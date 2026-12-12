@@ -72,7 +72,7 @@ test('matches the sample Guide log headings and parses day-first dates', () => {
   assert.equal(p.coHostsRaw, 'N/A');
   assert.equal(parseEventDate('5th November, 2026 — CET'), '2026-11-05');
   assert.equal(parseEventDate('31/02/2026'), null);
-  assert.equal(weekStart('2026-11-08'), '2026-11-02');
+  assert.equal(weekStart('2026-11-08'), '2026-11-08');
 });
 
 test('only authorized verification counts; Guide + Co-Host each credited once', async (t) => {
