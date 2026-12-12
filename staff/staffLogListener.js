@@ -14,6 +14,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { SCHEDULE, weekStart, counterContext, entryWeek } = require('./weeklySchedule');
 
 const DEFAULT_CONFIG = Object.freeze({
   guideChannelId: '795373221322686466',
@@ -21,7 +22,7 @@ const DEFAULT_CONFIG = Object.freeze({
   seniorRoleId: '1528783820097196083',
   approvalEmojis: ['1546161163304304771','🖊️','✅','👍', '852920746941612042','653206565146591232'], // Worldian_Tickmark custom emoji ID.
   allowAuthorToApproveOwnLog: false,  // Senior staff cannot approve their own log.
-  timezone: 'America/Vancouver',
+  timezone: SCHEDULE.timezone,
   guideHostPoints: 1,
   guideCoHostPoints: 0.5,
   guideHostBaseRobux: 5,
@@ -122,13 +123,6 @@ function localDate(now, timezone) {
   }).formatToParts(now);
   const v = (type) => parts.find((p) => p.type === type).value;
   return `${v('year')}-${v('month')}-${v('day')}`;
-}
-
-function weekStart(dateString) {
-  const d = new Date(`${dateString}T12:00:00.000Z`);
-  const day = (d.getUTCDay() + 6) % 7; // Monday-start weeks
-  d.setUTCDate(d.getUTCDate() - day);
-  return d.toISOString().slice(0, 10);
 }
 
 function emptyLogs() { return { schemaVersion: 1, staff: {}, guideExpeditions: {} }; }
@@ -460,7 +454,8 @@ function updateSarCountersAndPayments(logs, payments, config, now = new Date()) 
   logs.sarRescues ||= {};
   payments.staff ||= {};
   const today = localDate(now, config.timezone);
-  const thisWeek = weekStart(today);
+  const context = counterContext(loadJson('weeklyStaffReports.json', () => ({ weeks: {} }), config.dataDir), now);
+  const thisWeek = context.currentWeek;
   const thisMonth = today.slice(0, 7);
   const stats = new Map();
 
@@ -475,7 +470,7 @@ function updateSarCountersAndPayments(logs, payments, config, now = new Date()) 
 
   for (const entry of Object.values(logs.sarRescues)) {
     if (entry?.status !== 'approved' || !entry.onDutyId || !entry.date) continue;
-    const week = weekStart(entry.date);
+    const week = entryWeek(entry, context);
     const month = entry.date.slice(0, 7);
     // Only the On-Duty S&R is credited. Co-S&R is recorded but NOT paid;
     // a co-S&R payout/split policy has not been provided.
@@ -563,7 +558,8 @@ function updateCountersAndPayments(logs, payments, config, now = new Date()) {
   ensureLogObject(logs);
   payments.staff ||= {};
   const today = localDate(now, config.timezone);
-  const currentWeek = weekStart(today);
+  const context = counterContext(loadJson('weeklyStaffReports.json', () => ({ weeks: {} }), config.dataDir), now);
+  const currentWeek = context.currentWeek;
   const currentMonth = today.slice(0, 7);
   const stats = new Map();
 
@@ -583,7 +579,7 @@ function updateCountersAndPayments(logs, payments, config, now = new Date()) {
     // A historical expedition can have NO event date. It still counts toward
     // all-time hosting/cohosting, but never weekly/monthly quota or payment.
     if (!historical && !expedition.date) continue;
-    const w = historical ? null : weekStart(expedition.date);
+    const w = historical ? null : entryWeek(expedition, context);
     const m = historical ? null : expedition.date.slice(0, 7);
     const credit = (id, key, pointsRobux, payoutRole) => {
       const s = person(id);
@@ -956,7 +952,7 @@ function startStaffLogListener(client, options = {}) {
   client.on('messageUpdate', safe(handlers.onMessageUpdate));
   client.on('messageDelete', safe(handlers.onMessageDelete));
 
-  return { ...handlers, refreshStatistics, revokeLog: serial(revokeLog), config };
+  return { ...handlers, refreshStatistics, refreshStatisticsQueued: serial(refreshStatistics), revokeLog: serial(revokeLog), config };
 }
 
 

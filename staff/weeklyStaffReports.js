@@ -3,8 +3,8 @@
 /**
  * Weekly verified-log reports for World Expeditions Manager (discord.js v14).
  * Install as staff/weeklyStaffReports.js.
- *Ee
- * Saturday 09:00 America/Vancouver, for the preceding Saturday–Friday.
+ * Weekly cutoff and timezone are shared with the verified-log counters.
+ * Default: Saturday 23:00 Pacific, for the Sunday–Saturday reporting week.
  * No historical S&R scrape. Historical Guide imports have no quota/payment effect.
  * Requires startStaffLogListener(client) and its revokeLog method.
  */
@@ -18,9 +18,12 @@ const {
 } = require('discord.js');
 const inactivityStore = require('./inactivityStore');
 const warningStore = require('./warningStore');
+const {
+  scheduleKey, localClock, nextCutoffDate, nextDateAfterReport,
+  reportingPeriod, currentPeriod, dueFor, isWithin, savedPeriods,
+} = require('./weeklySchedule');
 
 const SETTINGS = Object.freeze({
-  timezone: 'America/Vancouver',
   guideChannelId: '1564900722930221157',
   sarChannelId: '1564902081071153302',
   paymentChannelId: '1562504428026732554',
@@ -64,39 +67,8 @@ function readState() {
   return readObject('weeklyStaffReports.json', () => ({ schemaVersion: 1, nextPublishDate: null, weeks: {} }));
 }
 function saveState(s) { saveObject('weeklyStaffReports.json', s); }
-function isoDay(d, timezone = SETTINGS.timezone) {
-  const f = new Intl.DateTimeFormat('en-US', { timeZone: timezone,
-    year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(d);
-  const v = k => f.find(x => x.type === k).value;
-  return `${v('year')}-${v('month')}-${v('day')}`;
-}
-function hourNow(d, timezone = SETTINGS.timezone) {
-  const f = new Intl.DateTimeFormat('en-GB', { timeZone: timezone,
-    hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(d);
-  return Number(f.find(x => x.type === 'hour').value) * 60 +
-    Number(f.find(x => x.type === 'minute').value);
-}
-function addDays(iso, number) {
-  const date = new Date(`${iso}T12:00:00Z`);
-  date.setUTCDate(date.getUTCDate() + number);
-  return date.toISOString().slice(0, 10);
-}
-function weekday(iso) { return new Date(`${iso}T12:00:00Z`).getUTCDay(); }
-function nextSaturday(date, now) {
-  const delta = (6 - weekday(date) + 7) % 7;
-  let next = addDays(date, delta);
-  return next;
-}
-function dueFor(publishDate, now) {
-  const today = isoDay(now);
-  return publishDate < today || (publishDate === today && hourNow(now) >= 9 * 60);
-}
-function reportingPeriod(publishDate) {
-  return { start: addDays(publishDate, -7), end: addDays(publishDate, -1), publishDate };
-}
-function isWithin(entry, period) {
-  return typeof entry.date === 'string' && entry.date >= period.start && entry.date <= period.end;
-}
+// Retain the old export name for callers, but use the configured cutoff day.
+function nextSaturday(date) { return nextCutoffDate(date); }
 function isLiveGuide(entry) {
   return entry.paymentEligibility === 'live' && entry.historicalImport !== true;
 }
@@ -345,6 +317,7 @@ function startWeeklyStaffReports(client, { listener, pollMs = SETTINGS.pollMs, n
   if (client.__weeklyStaffReportsStarted) return client.__weeklyStaffReportsStarted;
   const pending = new Map();
   let busy = Promise.resolve();
+  let lastRefreshedWeek = null;
   const serial = action => {
     const job = busy.then(action);
     busy = job.catch(() => {});
@@ -371,14 +344,23 @@ function startWeeklyStaffReports(client, { listener, pollMs = SETTINGS.pollMs, n
     return { guide: toList(SETTINGS.guideRoleId), sar: toList(SETTINGS.sarRoleId) };
   }
   function getWeek(state, period) {
+    const existing = state.weeks[period.start];
+    if (existing && existing.period.publishDate !== period.publishDate) {
+      throw Error('Weekly report key collision; previous report data was preserved.');
+    }
     return state.weeks[period.start] ||= {
       period, roster: null, warningApplied: { guide: {}, sar: {} }, posts: {},
     };
   }
   async function publishForDate(publishDate) {
     const state = getState();
-    const period = reportingPeriod(publishDate);
-    const week = getWeek(state, period);
+    // Always reuse a stored report period (including old Saturday-Friday
+    // reports) when refreshing or resuming it. Never recalculate old strikes
+    // against a newly configured calendar.
+    const existing = Object.values(state.weeks).find(w => w.period?.publishDate === publishDate);
+    const previous = savedPeriods(state).filter(p => p.publishDate < publishDate).at(-1) || null;
+    const period = existing?.period || reportingPeriod(publishDate, previous);
+    const week = existing || getWeek(state, period);
     const guild = await getGuild();
     state.botUserId = client.user?.id;
     if (!isId(state.botUserId)) throw Error('Client user is not ready.');
@@ -423,19 +405,47 @@ function startWeeklyStaffReports(client, { listener, pollMs = SETTINGS.pollMs, n
   }
   async function check() {
     const state = getState();
-    if (!state.nextPublishDate) {
-      state.nextPublishDate = nextSaturday(isoDay(now()), now());
+    const time = now();
+    const configuredKey = scheduleKey();
+    if (!state.nextPublishDate || state.scheduleKey !== configuredKey) {
+      // Preserve an in-progress report after an interrupted publish. For an
+      // old schedule with completed reports, advance to the next full week.
+      const queued = savedPeriods(state).find(p => p.publishDate === state.nextPublishDate);
+      const last = savedPeriods(state).at(-1);
+      if (!queued) {
+        state.nextPublishDate = last
+          ? nextDateAfterReport(last.publishDate)
+          : nextCutoffDate(state.nextPublishDate || localClock(time).day);
+      }
+      state.scheduleKey = configuredKey;
       saveState(state);
     }
+
+    // Roll over derived /staffprofile counts and current-week unpaid amounts
+    // even if no Discord log is submitted after the cutoff, or sending a
+    // report fails. The listener serializes this with log approvals.
+    const activeWeek = currentPeriod(time).start;
+    if (lastRefreshedWeek !== activeWeek) {
+      if (typeof listener.refreshStatisticsQueued === 'function') {
+        await listener.refreshStatisticsQueued(time);
+      } else if (typeof listener.refreshStatistics === 'function') {
+        await listener.refreshStatistics(time);
+      }
+      lastRefreshedWeek = activeWeek;
+    }
+
     let iterations = 0;
-    while (dueFor(state.nextPublishDate, now()) && iterations++ < 12) {
+    while (iterations++ < 12) {
       const date = state.nextPublishDate;
+      const stored = savedPeriods(state).find(p => p.publishDate === date) || null;
+      if (!dueFor(date, now(), stored)) break;
       await publishForDate(date);
       // Re-read to retain freshly saved report IDs, warnings and roster.
       const latest = getState();
-      latest.nextPublishDate = addDays(date, 7);
+      latest.nextPublishDate = nextDateAfterReport(date);
       saveState(latest);
       state.nextPublishDate = latest.nextPublishDate;
+      state.weeks = latest.weeks;
     }
     // Retry report edits interrupted after a senior removed an invalid log.
     const latest = getState();
@@ -591,4 +601,4 @@ function startWeeklyStaffReports(client, { listener, pollMs = SETTINGS.pollMs, n
   client.__weeklyStaffReportsStarted = result;
   return result;
 }
-module.exports = { startWeeklyStaffReports, buildWeek, reportingPeriod, nextSaturday };
+module.exports = { startWeeklyStaffReports, buildWeek, reportingPeriod, nextCutoffDate, nextSaturday };
