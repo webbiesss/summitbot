@@ -4,6 +4,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { SCHEDULE, localClock, addDays } = require('./weeklySchedule');
 const dataDir = process.env.SUMMITBOT_STAFF_DATA_DIR || path.join(__dirname, '..', 'data');
 const dbFile = path.join(dataDir, 'staffinactivitynotices.json');
 
@@ -13,9 +14,13 @@ function load() {
     if (!db || !Array.isArray(db.notices)) {
       throw new Error('Expected an object with a notices array');
     }
+    if (db.permanentExemptions === undefined) db.permanentExemptions = [];
+    if (!Array.isArray(db.permanentExemptions)) {
+      throw new Error('Expected a permanentExemptions array');
+    }
     return db;
   } catch (err) {
-    if (err.code === 'ENOENT') return { schemaVersion: 1, notices: [] };
+    if (err.code === 'ENOENT') return { schemaVersion: 1, notices: [], permanentExemptions: [] };
     throw new Error(`Cannot load staffinactivitynotices.json: ${err.message}`);
   }
 }
@@ -119,17 +124,83 @@ function removeNotice(userId, noticeId, actorId) {
   return notice;
 }
 
-// For the future weekly warnings module. Overlap with ANY day exempts the ENTIRE week.
+// Indefinite exemptions are deliberately separate from dated notices.
+// Keep every interval so later report refreshes use the policy in force
+// during that reporting period, not the person's current toggle state.
+function getPermanentExemption(userId, db = load()) {
+  const history = (db.permanentExemptions || []).filter(n => n.userId === userId);
+  const last = history.at(-1);
+  return {
+    enabled: Boolean(last && !last.disabledAt),
+    revision: history.reduce((n, item) => n + (item.disabledAt ? 2 : 1), 0),
+    enabledAt: last?.enabledAt || null,
+    enabledBy: last?.enabledBy || null,
+    disabledAt: last?.disabledAt || null,
+    disabledBy: last?.disabledBy || null,
+  };
+}
+
+// Explicit desired state + revision protects against double-clicks and two
+// senior staff acting on stale profile views. The command checks permissions.
+function setPermanentExemption({ userId, actorId, enabled, expectedRevision, now = new Date() }) {
+  if (!/^\d{17,20}$/.test(String(userId)) || !/^\d{17,20}$/.test(String(actorId))) {
+    throw Error('Invalid staff or editor Discord user ID.');
+  }
+  if (typeof enabled !== 'boolean' || !Number.isSafeInteger(expectedRevision) || expectedRevision < 0) {
+    throw Error('Invalid exemption state.');
+  }
+  const db = load();
+  const current = getPermanentExemption(userId, db);
+  if (current.revision !== expectedRevision || current.enabled === enabled) {
+    throw Error('The exemption changed since you opened this profile. Refresh and try again.');
+  }
+  const timestamp = now.toISOString();
+  if (timestamp < (current.disabledAt || current.enabledAt || '')) {
+    throw Error('Exemption changes must be in chronological order.');
+  }
+  if (enabled) {
+    db.permanentExemptions.push({
+      userId, enabledAt: timestamp, enabledBy: actorId,
+      disabledAt: null, disabledBy: null,
+    });
+  } else {
+    const active = db.permanentExemptions.findLast(n => n.userId === userId && !n.disabledAt);
+    active.disabledAt = timestamp;
+    active.disabledBy = actorId;
+  }
+  save(db);
+  return getPermanentExemption(userId, db);
+}
+
+// Match the weekly scheduler's local, half-open cutoff interval. Like a
+// dated inactivity notice, any overlap excuses the whole week. Ending the
+// exemption therefore resumes strikes with the next fully non-exempt week.
+function isPermanentExemptForPeriod(userId, period, db = load()) {
+  const timezone = period.timezone || SCHEDULE.timezone;
+  const start = period.startLocal || period.start + 'T00:00';
+  const end = period.endLocal || addDays(period.end, 1) + 'T00:00';
+  return (db.permanentExemptions || []).some(item => {
+    if (item.userId !== userId) return false;
+    const enabledAt = localClock(new Date(item.enabledAt), timezone).stamp;
+    const disabledAt = item.disabledAt ? localClock(new Date(item.disabledAt), timezone).stamp : null;
+    return enabledAt < end && (disabledAt === null || disabledAt > start);
+  });
+}
+
+// Overlap with ANY day exempts the ENTIRE week.
 // This function DOES NOT add/remove warnings or perform any weekly processing.
 function isExemptFromWeeklyWarning(userId, weekStart, weekEnd) {
   if (!checkDate(weekStart) || !checkDate(weekEnd) || weekStart > weekEnd) {
     throw new Error('Invalid ISO week date range.');
   }
-  return listForUser(userId).some((n) => !n.removedAt &&
-    n.startDate <= weekEnd && n.endDate >= weekStart);
+  const db = load();
+  return db.notices.some((n) => n.userId === userId && !n.removedAt &&
+    n.startDate <= weekEnd && n.endDate >= weekStart) ||
+    isPermanentExemptForPeriod(userId, { start: weekStart, end: weekEnd }, db);
 }
 
 module.exports = {
   load, listForUser, noticeStatus, durationDays, validateForm,
   createNotice, updateNotice, removeNotice, isExemptFromWeeklyWarning,
+  getPermanentExemption, setPermanentExemption, isPermanentExemptForPeriod,
 };
