@@ -177,12 +177,17 @@ function setPermanentExemption({ userId, actorId, enabled, expectedRevision, now
 // exemption therefore resumes strikes with the next fully non-exempt week.
 function isPermanentExemptForPeriod(userId, period, db = load()) {
   const timezone = period.timezone || SCHEDULE.timezone;
-  const start = period.startLocal || period.start + 'T00:00';
-  const end = period.endLocal || addDays(period.end, 1) + 'T00:00';
+  const start = (period.startLocal || period.start + 'T00:00') + ':00.000';
+  const end = (period.endLocal || addDays(period.end, 1) + 'T00:00') + ':00.000';
+  const stamp = value => {
+    const date = new Date(value);
+    // Preserve seconds and milliseconds at the exact minute cutoff.
+    return localClock(date, timezone).stamp + date.toISOString().slice(16, 23);
+  };
   return (db.permanentExemptions || []).some(item => {
-    if (item.userId !== userId) return false;
-    const enabledAt = localClock(new Date(item.enabledAt), timezone).stamp;
-    const disabledAt = item.disabledAt ? localClock(new Date(item.disabledAt), timezone).stamp : null;
+    if (item.userId !== userId || (item.disabledAt && item.disabledAt === item.enabledAt)) return false;
+    const enabledAt = stamp(item.enabledAt);
+    const disabledAt = item.disabledAt ? stamp(item.disabledAt) : null;
     return enabledAt < end && (disabledAt === null || disabledAt > start);
   });
 }
