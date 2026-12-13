@@ -312,7 +312,7 @@ function render(dept, result, week, page = 0) {
       .setDescription(`**Period:** ${result.period.start} – ${result.period.end}\n` +
         `**Earned from approved logs:** ${money(gross)}\n` +
         `**Still unpaid from these logs:** ${money(due)}\n` +
-        '*Only verified-log base payouts are shown. Manual adjustments and Guide attendee bonuses not calculated are of right now. WIP*')
+        '*Approved Discord and manual log base payouts are included. Separate balance adjustments and Guide attendee bonuses are not included yet.*')
       .setFooter({ text: 'No automatic payout is performed.' }),
     new EmbedBuilder().setColor(0x3498db).setTitle(`Staff payments · Page ${page + 1}/${pages}`)
       .setDescription(list.join('\n') || 'No staff to display.')];
@@ -610,6 +610,7 @@ function startWeeklyStaffReports(client, { listener, pollMs = SETTINGS.pollMs, n
       }
       if (interaction.isButton() && x[1] === 'page') {
         const [, , weekKey, dept, direction] = x;
+        if (!['-1', '1'].includes(direction)) throw Error('Invalid page direction.');
         await interaction.deferUpdate();
         await serial(async () => {
           const state = getState();
@@ -751,7 +752,11 @@ function startWeeklyStaffReports(client, { listener, pollMs = SETTINGS.pollMs, n
       }
     } catch (error) {
       console.error('[weeklyReports] Interaction failed:', error);
-      if (interaction.deferred || interaction.replied) {
+      if (x[1] === 'page' && (interaction.deferred || interaction.replied)) {
+        // Do not replace a public report with an error or strip its buttons.
+        await interaction.followUp({ content: `Operation failed: ${String(error.message).slice(0, 300)}`,
+          flags: MessageFlags.Ephemeral }).catch(() => {});
+      } else if (interaction.deferred || interaction.replied) {
         await interaction.editReply({ content: `Operation failed: ${String(error.message).slice(0, 300)}`, components: [] }).catch(() => {});
       } else {
         await interaction.reply({ content: `Operation failed: ${String(error.message).slice(0, 300)}`,
