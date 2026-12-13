@@ -40,14 +40,19 @@ test('Guide and S&R quota posts omit files and edits clear existing attachments'
     assert.equal(edited.components[0].toJSON().components[2].label, 'Manage log');
   }
 });
-test('Staff payment report still includes its original text export', () => {
+test('Staff payment posts omit files and edits clear previous text exports', () => {
   const result = fixture();
   const rendered = render('payments', result, { period: result.period });
   const sent = reportPayload('payments', rendered, result.period);
-  assert.equal(sent.files.length, 1);
-  assert.equal(sent.files[0].name, 'payments_report_2026-12-13.txt');
-  assert.match(rendered.attachment, /STAFF PAYMENTS/);
-  assert.deepEqual(reportPayload('payments', rendered, result.period, true).attachments, []);
+  assert.equal(rendered.attachment, null);
+  assert.equal(sent.files, undefined);
+  assert.equal(sent.attachments, undefined);
+  const edited = reportPayload('payments', rendered, result.period, true);
+  assert.deepEqual(edited.attachments, []);
+  assert.equal(edited.files, undefined);
+  assert.deepEqual(edited.embeds, sent.embeds);
+  assert.deepEqual(edited.components, sent.components);
+  assert.equal(edited.embeds.length, 2);
 });
 test('Large rosters and logs remain reachable without exceeding embed limits', () => {
   const result = fixture(160, 95);
@@ -100,7 +105,7 @@ test('Payment rows display only the staff mention and combined earned Robux', ()
   ].join('\n'));
   assert.match(summary.description, /Earned from approved logs:\*\* 27\.5 R\$/);
   assert.match(summary.description, /Still unpaid from these logs:\*\* 18 R\$/);
-  assert.match(rendered.attachment, /Guide 9\.5 \| S&R 3 \| Total 12\.5 \| Unpaid log-derived 3/);
+  assert.equal(rendered.attachment, null);
   assert.equal(JSON.stringify(result), before);
 });
 test('Simplified payment rows preserve pagination and include every staff member', () => {
@@ -111,7 +116,10 @@ test('Simplified payment rows preserve pagination and include every staff member
   const seen = [];
   for (let page = 0; page < 3; page++) {
     const rendered = render('payments', result, { period: result.period }, page);
-    const staff = rendered.payload.embeds[1].toJSON();
+    const edited = reportPayload('payments', rendered, result.period, true);
+    assert.deepEqual(edited.attachments, []);
+    assert.equal(edited.files, undefined);
+    const staff = edited.embeds[1].toJSON();
     assert.equal(staff.title, 'Staff payments · Page ' + (page + 1) + '/3');
     for (const line of staff.description.split('\n')) {
       assert.match(line, /^<@\d+> — \*\*\d+(?:\.\d+)? R\$\*\*$/);
@@ -122,4 +130,20 @@ test('Simplified payment rows preserve pagination and include every staff member
     assert.equal(buttons[1].disabled, page === 2);
   }
   assert.deepEqual(seen, result.payments.map(p => p.id));
+});
+
+test('Empty staff payment reports also omit attachments and retain totals', () => {
+  const result = fixture();
+  result.payments = [];
+  const rendered = render('payments', result, { period: result.period });
+  const sent = reportPayload('payments', rendered, result.period);
+  assert.equal(sent.files, undefined);
+  assert.equal(rendered.attachment, null);
+  const [summary, staff] = sent.embeds.map(e => e.toJSON());
+  assert.match(summary.description, /Earned from approved logs:\*\* 0 R\$/);
+  assert.match(summary.description, /Still unpaid from these logs:\*\* 0 R\$/);
+  assert.equal(staff.description, 'No staff to display.');
+  const buttons = sent.components[0].toJSON().components;
+  assert.equal(buttons[0].disabled, true);
+  assert.equal(buttons[1].disabled, true);
 });
