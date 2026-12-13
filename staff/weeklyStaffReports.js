@@ -20,7 +20,7 @@ const inactivityStore = require('./inactivityStore');
 const warningStore = require('./warningStore');
 const {
   scheduleKey, localClock, nextCutoffDate, nextDateAfterReport,
-  reportingPeriod, currentPeriod, dueFor, isWithin, savedPeriods,
+  reportingPeriod, currentPeriod, dueFor, isWithin, savedPeriods, cutoffTime, SCHEDULE,
 } = require('./weeklySchedule');
 
 const SETTINGS = Object.freeze({
@@ -198,43 +198,70 @@ function makeLink(entry) {
   }
   return null;
 }
-function summaryLines(dept, result, week) {
+// Page by both line count and actual description length. Never silently
+// slice away staff rows or verified log entries when an export is absent.
+function paginateBlocks(blocks, maxChars, maxItems = Infinity, separator = '\n') {
+  const pages = [];
+  let page = [], length = 0;
+  for (const block of blocks) {
+    let rest = String(block);
+    const parts = [];
+    while (rest.length > maxChars) {
+      const cut = Math.max(rest.lastIndexOf(' ', maxChars), rest.lastIndexOf('\n', maxChars));
+      const end = cut > 0 ? cut : maxChars;
+      parts.push(rest.slice(0, end));
+      rest = rest.slice(end).trimStart();
+    }
+    parts.push(rest);
+    for (const part of parts) {
+      const added = part.length + (page.length ? separator.length : 0);
+      if (page.length && (page.length >= maxItems || length + added > maxChars)) {
+        pages.push(page.join(separator));
+        page = [];
+        length = 0;
+      }
+      length += part.length + (page.length ? separator.length : 0);
+      page.push(part);
+    }
+  }
+  if (page.length) pages.push(page.join(separator));
+  return pages.length ? pages : [''];
+}
+
+function compactMentions(ids, limit = 8) {
+  if (!ids.length) return 'None';
+  return ids.slice(0, limit).map(mention).join(', ') +
+    (ids.length > limit ? ', and ' + (ids.length - limit) + ' others (see quota pages)' : '');
+}
+
+function summaryPages(dept, result) {
   const data = result.byDept[dept];
   const header = [
-    `**Period:** ${result.period.start} – ${result.period.end}`,
-    `**Quota:** ${points(data.target)} ${dept === 'guide' ? 'expedition points' : 'rescued attendees'}`,
+    '**Period:** ' + result.period.start + ' – ' + result.period.end,
+    '**Quota:** ' + points(data.target) + ' ' + (dept === 'guide' ? 'expedition points' : 'rescued attendees'),
     '**Key:** 🏅 First · 🎗️ Second · 🪙 Met quota · ❌ Warning · 🛡️ Excused',
-    `**${dept === 'guide' ? 'Guide(s)' : 'S&R staff'} of the Week:** ${data.topIds.length ? data.topIds.map(mention).join(', ') : 'None'}`,
-    `**Runner-up:** ${data.secondIds.length ? data.secondIds.map(mention).join(', ') : 'None'}`,
+    '**' + (dept === 'guide' ? 'Guide(s)' : 'S&R staff') + ' of the Week:** ' + compactMentions(data.topIds),
+    '**Runner-up:** ' + compactMentions(data.secondIds),
     '', '**Staff quota results**',
-  ];
+  ].join('\n');
   const lines = data.people.length ? data.people.map(p =>
-    `${p.award}${p.needsWarning && p.award !== '❌' ? ' ❌' : ''} ${mention(p.id)} — **${points(p.score)} / ${points(data.target)}**${p.excused ? ' (excused)' : ''}`) :
-    ['No active department staff found.'];
-  const warnings = data.people.filter(p => p.needsWarning).map(p => mention(p.id));
+    p.award + (p.needsWarning && p.award !== '❌' ? ' ❌' : '') + ' ' +
+    mention(p.id) + ' — **' + points(p.score) + ' / ' + points(data.target) + '**' +
+    (p.excused ? ' (excused)' : '')) : ['No active department staff found.'];
+  const warnings = data.people.filter(p => p.needsWarning).map(p => p.id);
   const final = [
-    '', `**${dept === 'guide' ? 'Expeditions hosted' : 'S&R operations'}:** ${data.totalOperations}`,
-    ...(dept === 'sar' ? [`**Rescued attendees:** ${data.totalUnits}`] : []),
-    `**Warnings for this period:** ${warnings.length ? warnings.slice(0, 12).join(', ') + (warnings.length > 12 ? `, and ${warnings.length - 12} others (see export)` : '') : 'None'}`,
-    `**Next report:** ${addDays(result.period.publishDate, 7)} at 9:00 AM Pacific`,
-  ];
-  const full = [...header, ...lines, ...final];
-  const visible = [...header];
-  let hidden = 0;
-  for (let i = 0; i < lines.length; i++) {
-    if (([...visible, lines[i], ...final].join('\n')).length > 2650) {
-      hidden = lines.length - i;
-      break;
-    }
-    visible.push(lines[i]);
-  }
-  if (hidden) visible.push(`*${hidden} additional staff listed in the attached roster export.*`);
-  visible.push(...final);
-  return { shown: visible.join('\n').slice(0, 2800), full: full.join('\n') };
+    '', '**' + (dept === 'guide' ? 'Expeditions hosted' : 'S&R operations') + ':** ' + data.totalOperations,
+    ...(dept === 'sar' ? ['**Rescued attendees:** ' + data.totalUnits] : []),
+    '**Warnings for this period:** ' + compactMentions(warnings, 12),
+    '**Next report:** ' + nextDateAfterReport(result.period.publishDate) + ' at ' +
+      cutoffTime() + ' (' + SCHEDULE.timezone + ')',
+  ].join('\n');
+  const rosterPages = paginateBlocks(lines, 2650 - header.length - final.length - 2);
+  return rosterPages.map(rows => header + '\n' + rows + '\n' + final);
 }
 function formatLog(e, number, dept) {
   const link = makeLink(e);
-  const url = link ? `[Open log](${link})` : 'Link unavailable';
+  const url = link ? `[Open log](${link})` : `Log ID: ${escapeText(e.messageId || 'unknown')} (link unavailable)`;
   const removed = e.status === 'removed';
   if (dept === 'guide') {
     const coHosts = (e.coHostIds || []).map(mention).join(', ') || 'N/A';
@@ -262,7 +289,11 @@ function makeButtons(weekKey, dept, page, pages) {
 function render(dept, result, week, page = 0) {
   const isPayment = dept === 'payments';
   const data = isPayment ? result.payments : result.byDept[dept].entries;
-  const pages = Math.max(1, Math.ceil(data.length / SETTINGS.pageSize));
+  const summaries = isPayment ? null : summaryPages(dept, result);
+  const logPages = isPayment ? null : paginateBlocks(
+    data.map((entry, i) => formatLog(entry, i + 1, dept)), 2900, SETTINGS.pageSize, '\n\n');
+  const pages = isPayment ? Math.max(1, Math.ceil(data.length / SETTINGS.pageSize))
+    : Math.max(summaries.length, logPages.length);
   page = Math.min(Math.max(0, page), pages - 1);
   let embeds;
   let attachment = null;
@@ -283,21 +314,32 @@ function render(dept, result, week, page = 0) {
       data.map(p => `${p.id} | Guide ${p.guide} | S&R ${p.sar} | Total ${p.total} | Unpaid log-derived ${p.unpaid}`).join('\n');
   } else {
     const title = dept === 'guide' ? '🧭 Guide weekly quota report' : '⛑️ S&R weekly quota report';
-    const summary = summaryLines(dept, result, week);
-    const logs = data.slice(page * SETTINGS.pageSize, (page + 1) * SETTINGS.pageSize)
-      .map((e, index) => formatLog(e, page * SETTINGS.pageSize + index + 1, dept));
-    embeds = [new EmbedBuilder().setColor(0x20a461).setTitle(title)
-      .setDescription(summary.shown),
-    new EmbedBuilder().setColor(0x3498db).setTitle(`Verified logs · Page ${page + 1}/${pages}`)
-      .setDescription(logs.join('\n\n').slice(0, 2900) || 'No approved logs recorded for this week.')
-      .setFooter({ text: `#1–#${data.length} · Numbering remains stable after removals.` })];
-    attachment = `${summary.full}\n\nALL LOGS\n` + data.map((e, index) =>
-      `#${index + 1} | ${e.messageId} | ${e.date} | ${e.status} | ${makeLink(e) || ''}`).join('\n');
+    // A shared page control makes both full rosters and all logs reachable.
+    // Hold the shorter section at its last page instead of showing blanks.
+    const staffPage = Math.min(page, summaries.length - 1);
+    const logPage = Math.min(page, logPages.length - 1);
+    embeds = [new EmbedBuilder().setColor(0x20a461)
+      .setTitle(title + (summaries.length > 1 ? ' · Staff ' + (staffPage + 1) + '/' + summaries.length : ''))
+      .setDescription(summaries[staffPage]),
+    new EmbedBuilder().setColor(0x3498db)
+      .setTitle('Verified logs · Page ' + (logPage + 1) + '/' + logPages.length)
+      .setDescription(logPages[logPage] || 'No approved logs recorded for this week.')
+      .setFooter({ text: data.length ? '#1–#' + data.length + ' · Numbering remains stable after removals.' : 'No logs.' })];
+    // Guide and S&R reports intentionally have no file attachment.
   }
   return { page, payload: {
     embeds, components: makeButtons(week.period.start, dept, page, pages),
     allowedMentions: { parse: [] },
   }, attachment };
+}
+function reportPayload(dept, rendered, period, editing = false) {
+  if (dept !== 'payments') {
+    // Explicitly remove previous attachments when editing old quota reports.
+    return editing ? { ...rendered.payload, attachments: [] } : rendered.payload;
+  }
+  const files = [new AttachmentBuilder(Buffer.from(rendered.attachment + '\n', 'utf8'),
+    { name: 'payments_report_' + period.start + '.txt' })];
+  return { ...rendered.payload, ...(editing ? { attachments: [] } : {}), files };
 }
 function reportChannel(dept) {
   return dept === 'guide' ? SETTINGS.guideChannelId :
@@ -378,24 +420,18 @@ function startWeeklyStaffReports(client, { listener, pollMs = SETTINGS.pollMs, n
       if (!channel || typeof channel.send !== 'function') throw Error(`Report channel unavailable: ${dept}`);
       const old = week.posts[dept];
       const rendered = render(dept, result, week, old?.page || 0);
-      const payload = rendered.payload;
       if (old?.messageId) {
         try {
           const msg = await channel.messages.fetch(old.messageId);
-          await msg.edit({ ...payload, attachments: [], files: [
-            new AttachmentBuilder(Buffer.from(rendered.attachment + '\n', 'utf8'),
-              { name: `${dept}_report_${period.start}.txt` })
-          ] });
+          await msg.edit(reportPayload(dept, rendered, period, true));
+          old.page = rendered.page;
           continue;
         } catch (err) {
           // Do not create duplicates merely because a channel temporarily denies edits.
           if (err.code !== 10008) throw err; // 10008 = Unknown Message
         }
       }
-      const filename = `${dept}_report_${period.start}.txt`;
-      const msg = await channel.send({ ...payload,
-        files: [new AttachmentBuilder(Buffer.from(rendered.attachment + '\n', 'utf8'), { name: filename })],
-      });
+      const msg = await channel.send(reportPayload(dept, rendered, period));
       week.posts[dept] = { channelId: channel.id, messageId: msg.id, page: rendered.page };
       saveState(state);
     }
@@ -487,7 +523,7 @@ function startWeeklyStaffReports(client, { listener, pollMs = SETTINGS.pollMs, n
         const result = buildWeek(logs, match.week);
         const visible = render(dept, result, match.week, (match.post.page || 0) + Number(direction));
         match.post.page = visible.page;
-        await interaction.update(visible.payload);
+        await interaction.update(dept === 'payments' ? visible.payload : { ...visible.payload, attachments: [] });
         saveState(state);
         return;
       }
@@ -601,4 +637,4 @@ function startWeeklyStaffReports(client, { listener, pollMs = SETTINGS.pollMs, n
   client.__weeklyStaffReportsStarted = result;
   return result;
 }
-module.exports = { startWeeklyStaffReports, buildWeek, reportingPeriod, nextCutoffDate, nextSaturday };
+module.exports = { startWeeklyStaffReports, buildWeek, reportingPeriod, nextCutoffDate, nextSaturday, render, reportPayload };
