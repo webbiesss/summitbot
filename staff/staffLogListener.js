@@ -1291,8 +1291,83 @@ async function recoverStaffApprovals(client, options = {}) {
   return result;
 }
 
+/**
+ * Explicit offline migration for already-approved live Guide messages whose
+ * inclusive Climbers field was not captured by older versions. Never import
+ * history, reapprove logs, trust edited content or reopen settled base pay.
+ * Stop the main bot before applying to avoid competing JSON writers.
+ */
+async function recoverGuideAttendance(client, options = {}) {
+  const config = approvalConfig(options);
+  const dryRun = options.dryRun !== false;
+  const logs = ensureLogObject(loadJson('stafflogs.json', emptyLogs, config.dataDir));
+  const summary = { dryRun, examined: 0, recovered: 0, missing: 0, invalid: 0,
+    changed: 0, unavailable: 0, settled: 0, recoveredLogs: [], bonusChanges: [] };
+  const before = new Map(Object.values(logs.guideExpeditions).map(e =>
+    [e.messageId, e.attendeeBonusPayment?.robux || 0]));
+  const channels = new Map();
+  for (const entry of Object.values(logs.guideExpeditions)) {
+    if (!entry || entry.status !== 'approved' || entry.paymentEligibility !== 'live' ||
+        entry.historicalImport || entry.manual || entry.attendeeCountStatus === 'verified_inclusive_count') continue;
+    summary.examined++;
+    const base = entry.basePayments?.find(p => p.role === 'host' && p.userId === entry.guideId);
+    if (!base || base.status !== 'unpaid' || entry.attendeeBonusPayment) {
+      summary.settled++;
+      continue;
+    }
+    if (!entry.contentHash || !entry.channelId || !entry.guildId || entry.deletedAfterApproval) {
+      summary.unavailable++;
+      continue;
+    }
+    if (entry.editedAfterApproval) {
+      summary.changed++;
+      continue;
+    }
+    let message;
+    try {
+      if (!channels.has(entry.channelId)) channels.set(entry.channelId, await client.channels.fetch(entry.channelId));
+      const channel = channels.get(entry.channelId);
+      message = await channel.messages.fetch({ message: entry.messageId, force: true, cache: false });
+      if (!message || message.id !== entry.messageId || message.guildId !== entry.guildId ||
+          !inChannelOrThread(message, config.guideChannelId)) throw Error('Wrong message or channel.');
+    } catch (error) {
+      summary.unavailable++;
+      continue;
+    }
+    if (hashContent(message.content) !== entry.contentHash) {
+      summary.changed++;
+      continue;
+    }
+    const parsed = parseGuideLog(message.content);
+    if (!parsed?.climbersRaw) {
+      summary.missing++;
+      continue;
+    }
+    const count = parseInclusiveClimbers(parsed.climbersRaw, entry.guideId, entry.coHostIds || []);
+    if (count?.attendeeCountStatus !== 'verified_inclusive_count') {
+      summary.invalid++;
+      continue;
+    }
+    Object.assign(entry, count, { climbersRaw: parsed.climbersRaw, attendanceRecoveredAt: new Date().toISOString() });
+    summary.recovered++;
+    summary.recoveredLogs.push({ messageId: entry.messageId, guideId: entry.guideId,
+      totalClimbers: entry.verifiedClimberCount, eligibleAttendees: entry.eligibleAttendeeCount });
+  }
+  allocateGuideBonuses(logs.guideExpeditions, config);
+  for (const entry of Object.values(logs.guideExpeditions)) {
+    const previous = before.get(entry.messageId) || 0;
+    const next = entry.attendeeBonusPayment?.robux || 0;
+    if (previous !== next) summary.bonusChanges.push({
+      messageId: entry.messageId, guideId: entry.guideId, date: entry.date, previous, next,
+    });
+  }
+  if (!dryRun) persistDerived(logs, config);
+  return summary;
+}
+
 module.exports = {
   startStaffLogListener,
+  recoverGuideAttendance,
   recoverStaffApprovals,
   parseGuideLog,
   parseHistoricalGuideLog,
