@@ -1,6 +1,6 @@
 'use strict';
 
-// discord.js v14. Reads quota/payment data; writes inactivity notices and manually edited warnings.
+// discord.js v14. Reads quota/payment data; writes inactivity notices, exemptions and manually edited warnings.
 const crypto = require('node:crypto');
 const {
   SlashCommandBuilder,
@@ -14,7 +14,7 @@ const {
   MessageFlags,
 } = require('discord.js');
 
-const cfg = require('../staff/profileConfig');
+const cfg = require('../staff/profileconfig');
 const {
   loadStaffProfileData, formatRobux, roleOrHigher,
   hasDepartmentRole, getLocalToday,
@@ -186,6 +186,7 @@ async function renderNotices(interaction, session) {
   const sar = hasDepartmentRole(member, cfg.sarRoleId);
   const today = getLocalToday();
   const list = relevantNotices(session.targetId, today);
+  const exemption = notices.getPermanentExemption(session.targetId);
   const pages = Math.max(1, Math.ceil(list.ordered.length / cfg.noticesPerPage));
   session.totalNoticePages = pages;
   session.noticePage = Math.max(0, Math.min(session.noticePage, pages - 1));
@@ -196,7 +197,13 @@ async function renderNotices(interaction, session) {
     .setTitle('🟢 Inactivity Notices')
     .setDescription(`**Staff member:** ${safeMarkdown(member.user.username)}\n` +
       `Today: ${today} (${cfg.timezone})\n` +
-      `Notices page ${session.noticePage + 1} of ${pages}`);
+      `Notices page ${session.noticePage + 1} of ${pages}\n\n` +
+      `**Indefinite activity-strike exemption:** ${exemption.enabled ? '🛡️ Enabled' : 'Disabled'}\n` +
+      'Applies to Guide and S&R. Activity and Robux earnings are unaffected.' +
+      (exemption.enabledAt
+        ? `\n*Last ${exemption.enabled ? 'enabled' : 'disabled'} by <@${exemption.enabled ? exemption.enabledBy : exemption.disabledBy}> · <t:${Math.floor(Date.parse(exemption.enabled ? exemption.enabledAt : exemption.disabledAt) / 1000)}:d>*`
+        : '') +
+      '\n*Any week overlapping an exemption is excused.*');
   const currentHeader = new EmbedBuilder().setColor(cfg.green)
     .setDescription(`**Current inactivity notices** (${list.current.length})` +
       (list.current.length === 0 ? '\nNo current notices.' : ''));
@@ -240,6 +247,10 @@ async function renderNotices(interaction, session) {
   const viewer = await interaction.guild.members.fetch(session.viewerId);
   if (roleOrHigher(viewer, cfg.seniorRoleId)) {
     actionButtons.push(button(session, 'editwarnings', 'Edit warnings', ButtonStyle.Secondary));
+    actionButtons.push(button(session,
+      `exemption:${exemption.revision}:${exemption.enabled ? 'off' : 'on'}`,
+      exemption.enabled ? 'Disable strike exemption' : 'Enable strike exemption',
+      exemption.enabled ? ButtonStyle.Danger : ButtonStyle.Success));
   }
   rows.push(new ActionRowBuilder().addComponents(...actionButtons));
   // An action row for each visible notice; at most 3 notices + 2 navigation rows.
@@ -285,6 +296,37 @@ async function authorize(interaction, session) {
   const viewer = await interaction.guild.members.fetch(session.viewerId);
   if (!roleOrHigher(viewer, cfg.staffRoleId)) return false;
   return session.targetId === session.viewerId || roleOrHigher(viewer, cfg.seniorRoleId);
+}
+
+// Single-click action; never toggle blindly from a stale profile.
+// Re-fetch the member from Discord before the write, rather than trusting
+// the role checks made when the profile was originally opened.
+async function changePermanentExemption(buttonInteraction, commandInteraction, session, action) {
+  const match = /^exemption:(\d+):(on|off)$/.exec(action);
+  if (!match) throw Error('Invalid exemption button.');
+  await buttonInteraction.deferUpdate();
+  const viewer = await buttonInteraction.guild.members.fetch({ user: session.viewerId, force: true });
+  if (buttonInteraction.user.id !== session.viewerId || Date.now() >= session.expiresAt ||
+      !roleOrHigher(viewer, cfg.staffRoleId) || !roleOrHigher(viewer, cfg.seniorRoleId)) {
+    await buttonInteraction.followUp({ content: 'Only senior staff can change activity-strike exemptions.',
+      flags: MessageFlags.Ephemeral });
+    return;
+  }
+  const result = notices.setPermanentExemption({
+    userId: session.targetId, actorId: session.viewerId, enabled: match[2] === 'on',
+    expectedRevision: Number(match[1]),
+  });
+  session.page = 2;
+  try {
+    await commandInteraction.editReply(await render(commandInteraction, session));
+  } catch (error) {
+    console.error('[staffprofile] Exemption saved; render failed:', error);
+    await buttonInteraction.followUp({
+      content: 'Activity-strike exemption ' + (result.enabled ? 'enabled' : 'disabled') +
+        ', but the profile could not refresh. Reopen /staffprofile to see the saved state.',
+      flags: MessageFlags.Ephemeral,
+    });
+  }
 }
 
 async function startForm(buttonInteraction, commandInteraction, session, action, noticeId) {
@@ -559,6 +601,10 @@ module.exports = {
         if (action === 'close') {
           await buttonInteraction.update({ components: [] });
           collector.stop('closed');
+          return;
+        }
+        if (action.startsWith('exemption:')) {
+          await changePermanentExemption(buttonInteraction, interaction, session, action);
           return;
         }
         if (action === 'editwarnings') {
