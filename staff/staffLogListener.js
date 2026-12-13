@@ -14,14 +14,17 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { SCHEDULE, weekStart, counterContext, entryWeek } = require('./weeklySchedule');
+const { SCHEDULE, weekStart, counterContext, entryWeek, isWithin } = require('./weeklySchedule');
 
 const DEFAULT_CONFIG = Object.freeze({
   guideChannelId: '795373221322686466',
   sarChannelId: '1539274200227909792',
-  seniorRoleId: '1528783820097196083',
+  // Members holding this role or higher may approve another person's log.
+  minimumApprovalRoleId: '1528783820097196083',
+  // Keep self-approval restricted to HRs even if ordinary approval is delegated.
+  minimumSelfApprovalRoleId: '1528783820097196083',
   approvalEmojis: ['1546161163304304771','🖊️','✅','👍', '852920746941612042','653206565146591232'], // Worldian_Tickmark custom emoji ID.
-  allowAuthorToApproveOwnLog: false,  // Senior staff cannot approve their own log.
+  allowAuthorToApproveOwnLog: true, // Only if the self-approval role check also passes.
   timezone: SCHEDULE.timezone,
   guideHostPoints: 1,
   guideCoHostPoints: 0.5,
@@ -206,11 +209,39 @@ async function resolveParticipants(parsed, message, config) {
   return { hostId: host.id, coHostIds, issues };
 }
 
-function isSenior(member, requiredId) {
-  if (!member?.roles?.cache) return false;
+function approvalConfig(options = {}) {
+  const config = { ...DEFAULT_CONFIG, ...options };
+  // Preserve old callers that provided seniorRoleId, unless they supply
+  // the newer explicit settings.
+  if (options.seniorRoleId !== undefined) {
+    config.minimumApprovalRoleId = options.minimumApprovalRoleId ?? options.seniorRoleId;
+    config.minimumSelfApprovalRoleId = options.minimumSelfApprovalRoleId ?? options.seniorRoleId;
+  }
+  config.approvalEmojis = [...config.approvalEmojis].map(String);
+  return config;
+}
+
+function hasRoleOrHigher(member, requiredId) {
+  if (!member?.roles?.cache || !requiredId) return false;
   if (member.roles.cache.has(requiredId)) return true;
-  const senior = member.guild?.roles?.cache?.get(requiredId);
-  return Boolean(senior && member.roles.highest?.position >= senior.position);
+  const required = member.guild?.roles?.cache?.get(requiredId);
+  const highest = member.roles.highest;
+  if (!required || !highest) return false;
+  // Discord resolves ties in position with role ID ordering.
+  return typeof highest.comparePositionTo === 'function'
+    ? highest.comparePositionTo(required) >= 0
+    : highest.position >= required.position;
+}
+
+async function canApprove(message, user, config) {
+  if (!user?.id || user.bot || !message?.guild || message.author?.bot) return false;
+  const self = user.id === message.author?.id;
+  if (self && !config.allowAuthorToApproveOwnLog) return false;
+  let member;
+  try { member = await message.guild.members.fetch(user.id); }
+  catch (_) { return false; }
+  if (!hasRoleOrHigher(member, config.minimumApprovalRoleId)) return false;
+  return !self || hasRoleOrHigher(member, config.minimumSelfApprovalRoleId);
 }
 
 function ensureLogObject(db) {
@@ -694,10 +725,68 @@ function makePending(message, parsed) {
   };
 }
 
+// Shared validation and ledger update for a verified live reaction or an
+// explicit offline recovery. The caller is responsible for permission checks
+// and persisting only after this function returns.
+async function applyVerifiedLog(message, reviewerId, logs, config, source) {
+  if (inChannelOrThread(message, config.sarChannelId)) {
+    // An S&R log MUST have been captured via messageCreate after cutover.
+    // This blocks older messages that receive a fresh reaction later.
+    const existing = logs.sarRescues[message.id];
+    if (!existing || ['approved', 'deleted', 'removed'].includes(existing.status)) return;
+    const parsed = parseSarLog(message.content);
+    if (!parsed) return;
+    const entry = makeSarEntry(message, parsed);
+    const onDuty = await resolveUser(parsed.onDutyRaw, message, config);
+    if (!onDuty.id) entry.parseIssues.push(onDuty.error);
+    else entry.onDutyId = onDuty.id;
+
+    for (const raw of sarNames(parsed.coSarRaw)) {
+      const coSar = await resolveUser(raw, message, config);
+      if (!coSar.id) entry.parseIssues.push(coSar.error);
+      else if (!entry.coSarIds.includes(coSar.id)) entry.coSarIds.push(coSar.id);
+    }
+    if (entry.onDutyId && entry.coSarIds.includes(entry.onDutyId)) {
+      entry.parseIssues.push('On-Duty S&R cannot also be Co-S&R.');
+    }
+    if (entry.parseIssues.length) {
+      entry.status = 'needs_review';
+      logs.sarRescues[message.id] = entry;
+      return entry;
+    }
+    entry.status = 'approved';
+    entry.approvedBy = reviewerId;
+    entry.approvedAt = new Date().toISOString();
+    entry.verificationSource = source;
+    logs.sarRescues[message.id] = entry;
+    return entry;
+  }
+
+  if (!inChannelOrThread(message, config.guideChannelId)) return;
+  if (['approved', 'deleted', 'removed'].includes(logs.guideExpeditions[message.id]?.status)) return;
+  const eligibility = classificationForMessage(message, logs);
+  const parsed = eligibility === 'historical'
+    ? parseHistoricalGuideLog(message.content) : parseGuideLog(message.content);
+  if (!parsed) return;
+  const participants = await resolveParticipants(parsed, message, config);
+  const entry = makePending(message, parsed);
+  entry.parseIssues = participants.issues;
+  if (participants.issues.length) {
+    entry.status = 'needs_review';
+    entry.paymentEligibility = eligibility;
+    logs.guideExpeditions[message.id] = entry;
+    return entry;
+  }
+
+  const approved = approvedEntry(message, parsed, participants, reviewerId, config,
+    eligibility, source);
+  logs.guideExpeditions[message.id] = approved;
+  return approved;
+}
+
 function startStaffLogListener(client, options = {}) {
   if (!client || typeof client.on !== 'function') throw Error('Pass a discord.js Client.');
-  const config = { ...DEFAULT_CONFIG, ...options };
-  config.approvalEmojis = [...config.approvalEmojis].map(String);
+  const config = approvalConfig(options);
   fs.mkdirSync(config.dataDir, { recursive: true });
   // Create files if missing. Never overwrite existing records at startup.
   for (const [file, fallback] of [['stafflogs.json', emptyLogs], ['staffpayments.json', emptyPayments]]) {
@@ -768,72 +857,15 @@ function startStaffLogListener(client, options = {}) {
       return;
     }
     if (!message.guild || !message.guildId || message.author?.bot) return;
-    if (!config.allowAuthorToApproveOwnLog && message.author?.id === user.id) return;
-
-    let reviewer;
-    try { reviewer = await message.guild.members.fetch(user.id); }
-    catch (_) { return; }
-    if (!isSenior(reviewer, config.seniorRoleId)) return;
-
+    if (!(await canApprove(message, user, config))) return;
     const logs = ensureLogObject(loadJson('stafflogs.json', emptyLogs, config.dataDir));
-
-    if (inChannelOrThread(message, config.sarChannelId)) {
-      // An S&R log MUST have been captured via messageCreate after cutover.
-      // This blocks older messages that receive a fresh reaction later.
-      const existing = logs.sarRescues[message.id];
-      if (!existing || ['approved', 'deleted', 'removed'].includes(existing.status)) return;
-      const parsed = parseSarLog(message.content);
-      if (!parsed) return;
-      const entry = makeSarEntry(message, parsed);
-      const onDuty = await resolveUser(parsed.onDutyRaw, message, config);
-      if (!onDuty.id) entry.parseIssues.push(onDuty.error);
-      else entry.onDutyId = onDuty.id;
-
-      for (const raw of sarNames(parsed.coSarRaw)) {
-        const coSar = await resolveUser(raw, message, config);
-        if (!coSar.id) entry.parseIssues.push(coSar.error);
-        else if (!entry.coSarIds.includes(coSar.id)) entry.coSarIds.push(coSar.id);
-      }
-      if (entry.onDutyId && entry.coSarIds.includes(entry.onDutyId)) {
-        entry.parseIssues.push('On-Duty S&R cannot also be Co-S&R.');
-      }
-      if (entry.parseIssues.length) {
-        entry.status = 'needs_review';
-        logs.sarRescues[message.id] = entry;
-        saveJson('stafflogs.json', logs, config.dataDir);
-        console.warn(`[staffLogListener] S&R ${message.id} needs review: ${entry.parseIssues.join(' ')}`);
-        return;
-      }
-      entry.status = 'approved';
-      entry.approvedBy = user.id;
-      entry.approvedAt = new Date().toISOString();
-      logs.sarRescues[message.id] = entry;
-      persistDerived(logs, config);
-      return;
-    }
-
-    if (!inChannelOrThread(message, config.guideChannelId)) return;
-    if (['approved', 'deleted', 'removed'].includes(logs.guideExpeditions[message.id]?.status)) return;
-    const eligibility = classificationForMessage(message, logs);
-    const parsed = eligibility === 'historical'
-      ? parseHistoricalGuideLog(message.content) : parseGuideLog(message.content);
-    if (!parsed) return;
-    const participants = await resolveParticipants(parsed, message, config);
-    const entry = makePending(message, parsed);
-    entry.parseIssues = participants.issues;
-    if (participants.issues.length) {
-      entry.status = 'needs_review';
-      entry.paymentEligibility = eligibility;
-      logs.guideExpeditions[message.id] = entry;
+    const entry = await applyVerifiedLog(message, user.id, logs, config, 'live_reaction');
+    if (!entry) return;
+    if (entry.status === 'approved') persistDerived(logs, config);
+    else {
       saveJson('stafflogs.json', logs, config.dataDir);
-      console.warn(`[staffLogListener] Log ${message.id} needs review: ${participants.issues.join(' ')}`);
-      return;
+      console.warn('[staffLogListener] Log ' + message.id + ' needs review: ' + entry.parseIssues.join(' '));
     }
-
-    const approved = approvedEntry(message, parsed, participants, user.id, config,
-      eligibility, 'live_reaction');
-    logs.guideExpeditions[message.id] = approved;
-    persistDerived(logs, config);
   }
 
   async function onMessageUpdate(_oldMessage, newMessage) {
@@ -957,8 +989,8 @@ function startStaffLogListener(client, options = {}) {
 
 
 // Read reaction users from Discord, not from an incomplete cache. A historical
-// log only qualifies if the configured emoji was added by an authorized senior.
-async function historicalVerifier(message, config) {
+// log only qualifies if the configured emoji was added by an authorized reviewer.
+async function findAuthorizedVerifier(message, config) {
   for (const reaction of message.reactions?.cache?.values?.() || []) {
     const emoji = String(reaction.emoji?.id || reaction.emoji?.name || '');
     if (!config.approvalEmojis.includes(emoji)) continue;
@@ -967,13 +999,12 @@ async function historicalVerifier(message, config) {
       const users = await reaction.users.fetch({ limit: 100, ...(after ? { after } : {}) });
       if (!users.size) break;
       for (const user of users.values()) {
-        if (user.bot || (!config.allowAuthorToApproveOwnLog && user.id === message.author?.id)) continue;
-        let member;
-        try { member = await message.guild.members.fetch(user.id); } catch (_) { continue; }
-        if (isSenior(member, config.seniorRoleId)) return user.id;
+        if (await canApprove(message, user, config)) return user.id;
       }
       if (users.size < 100) break;
-      after = [...users.keys()].at(-1);
+      const next = [...users.keys()].reduce((smallest, id) => BigInt(id) > BigInt(smallest) ? id : smallest);
+      if (after && BigInt(next) <= BigInt(after)) throw Error('Reaction pagination stalled.');
+      after = next;
     }
   }
   return null;
@@ -1023,13 +1054,13 @@ async function guideHistoryChannels(channel, { includePrivateThreads = false } =
  * not credited. Errors stop import; rerunning is safe (message ID dedupe).
  */
 async function backfillGuideHistory(client, options = {}) {
-  const config = { ...DEFAULT_CONFIG, ...options };
+  const config = approvalConfig(options);
   const dryRun = options.dryRun !== false;
   const channel = await client.channels.fetch(config.guideChannelId);
   if (!channel) throw new Error(`Guide channel ${config.guideChannelId} unavailable.`);
   const logs = ensureLogObject(loadJson('stafflogs.json', emptyLogs, config.dataDir));
   const result = { scanned: 0, recognized: 0, imported: 0, updated: 0, alreadyPresent: 0,
-    approved: 0, needsReview: 0, pending: 0, channels: 0, dryRun };
+    approved: 0, needsReview: 0, pending: 0, channels: 0, skippedLive: 0, dryRun };
   // During dry-run, use the same tentative cutoff but never save it.
   initializeCutover(logs, new Date(), false);
   const channels = await guideHistoryChannels(channel, options);
@@ -1046,10 +1077,16 @@ async function backfillGuideHistory(client, options = {}) {
         result.alreadyPresent++;
         if (['approved', 'deleted', 'removed'].includes(existing.status)) continue;
       }
+      // Re-running the historical importer must never turn a missed live
+      // log into a statistics-only record. Use recoverStaffApprovals instead.
+      if (classificationForMessage(message, logs) === 'live') {
+        result.skippedLive++;
+        continue;
+      }
       const entry = makePending(message, parsed);
       entry.paymentEligibility = 'historical';
       entry.historicalImport = true;
-      const verifier = await historicalVerifier(message, config);
+      const verifier = await findAuthorizedVerifier(message, config);
       if (verifier) {
         const participants = await resolveParticipants(parsed, message, config);
         if (participants.issues.length) {
@@ -1079,8 +1116,111 @@ async function backfillGuideHistory(client, options = {}) {
   return result;
 }
 
+/**
+ * Offline reconciliation of existing, uncredited records. No channel history
+ * sweep is performed, and historical S&R messages are never imported.
+ * Stop the main bot before running this function in apply mode.
+ */
+async function recoverStaffApprovals(client, options = {}) {
+  const config = approvalConfig(options);
+  const dryRun = options.dryRun !== false;
+  const logs = ensureLogObject(loadJson('stafflogs.json', emptyLogs, config.dataDir));
+  if (!logs.guideListener?.historicalCutoffAt) {
+    throw Error('Existing staff ledger/cutover not found; run the main bot first.');
+  }
+  const reportState = loadJson('weeklyStaffReports.json', () => ({ weeks: {} }), config.dataDir);
+  const result = { dryRun, examined: 0, approved: 0, historical: 0, live: 0,
+    noValidReaction: 0, needsReview: 0, unavailable: 0, changed: 0,
+    guide: 0, sar: 0, refreshedReports: [], recovered: [], issues: [] };
+  const channels = new Map();
+  const affected = new Set();
+  for (const [department, entries, channelId] of [
+    ['guide', logs.guideExpeditions, config.guideChannelId],
+    ['sar', logs.sarRescues, config.sarChannelId],
+  ]) {
+    for (const [id, existing] of Object.entries(entries)) {
+      if (!['pending', 'needs_review', 'unrecognized'].includes(existing?.status)) continue;
+      result.examined++;
+      // No guesses about old messages without a stored channel or content hash.
+      if (!existing.channelId || !existing.guildId || !existing.contentHash) {
+        result.unavailable++;
+        result.issues.push({ department, id, reason: 'Missing stored message metadata.' });
+        continue;
+      }
+      let message;
+      try {
+        if (!channels.has(existing.channelId)) {
+          channels.set(existing.channelId, await client.channels.fetch(existing.channelId));
+        }
+        const channel = channels.get(existing.channelId);
+        if (!channel?.messages?.fetch) throw Error('Channel unavailable.');
+        message = await channel.messages.fetch({ message: id, force: true, cache: false });
+        if (!message || message.id !== id || message.guildId !== existing.guildId ||
+            !message.guild || message.author?.bot || !inChannelOrThread(message, channelId)) {
+          throw Error('Message is not in the expected staff channel/guild.');
+        }
+      } catch (err) {
+        result.unavailable++;
+        result.issues.push({ department, id, reason: String(err.message || err) });
+        continue;
+      }
+      if (hashContent(message.content) !== existing.contentHash) {
+        result.changed++;
+        result.issues.push({ department, id, reason: 'Content changed; request a fresh approval reaction.' });
+        continue;
+      }
+      let verifier;
+      try { verifier = await findAuthorizedVerifier(message, config); }
+      catch (err) {
+        result.unavailable++;
+        result.issues.push({ department, id, reason: 'Cannot inspect reactions: ' + String(err.message || err) });
+        continue;
+      }
+      if (!verifier) {
+        result.noValidReaction++;
+        continue;
+      }
+
+      const entry = await applyVerifiedLog(message, verifier, logs, config, 'recovered_reaction');
+      if (!entry || entry.status !== 'approved') {
+        // Preserve the existing ledger rather than changing unresolved records.
+        entries[id] = existing;
+        result.needsReview++;
+        result.issues.push({ department, id, reason: entry?.parseIssues?.join(' ') || 'Unrecognized log.' });
+        continue;
+      }
+      const historical = department === 'guide' && entry.paymentEligibility === 'historical';
+      if (historical) {
+        entry.historicalImport = existing.historicalImport === true;
+        result.historical++;
+      } else {
+        result.live++;
+        for (const [key, week] of Object.entries(reportState.weeks || {})) {
+          if (week?.period && isWithin(entry, week.period)) {
+            affected.add(key);
+            week.needsRefresh = true;
+          }
+        }
+      }
+      result.approved++;
+      result[department]++;
+      result.recovered.push({ department, id, approvedBy: verifier, historical,
+        selfApproved: message.author?.id === verifier });
+    }
+  }
+  result.refreshedReports = [...affected];
+  if (!dryRun && result.approved) {
+    // Flag old reports first. If a later write fails, the next bot startup
+    // can safely refresh those reports from whichever ledger is present.
+    if (affected.size) saveJson('weeklyStaffReports.json', reportState, config.dataDir);
+    persistDerived(logs, config);
+  }
+  return result;
+}
+
 module.exports = {
   startStaffLogListener,
+  recoverStaffApprovals,
   parseGuideLog,
   parseHistoricalGuideLog,
   parseEventDate,
