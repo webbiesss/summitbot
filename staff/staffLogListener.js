@@ -15,6 +15,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { SCHEDULE, weekStart, counterContext, entryWeek, isWithin } = require('./weeklySchedule');
+const { buildManualEntry, findMatchingEvent } = require('./manualStaffLogs');
 
 const DEFAULT_CONFIG = Object.freeze({
   guideChannelId: '795373221322686466',
@@ -728,6 +729,20 @@ function makePending(message, parsed) {
 // Shared validation and ledger update for a verified live reaction or an
 // explicit offline recovery. The caller is responsible for permission checks
 // and persisting only after this function returns.
+// Do not pay a subsequently verified Discord log twice when an HR has
+// already manually entered that same staff member's timed operation.
+function flagManualDuplicate(entry, entries, department, config) {
+  const duplicate = findMatchingEvent(entries, entry, department, { manualOnly: true, timezone: config.timezone });
+  if (!duplicate) return false;
+  entry.status = 'needs_review';
+  entry.approvedBy = null;
+  entry.approvedAt = null;
+  entry.manualDuplicateId = duplicate.messageId;
+  entry.parseIssues.push('Possible duplicate of manual log ' + duplicate.messageId +
+    '; remove the manual correction before approving this log if it is the same operation.');
+  return true;
+}
+
 async function applyVerifiedLog(message, reviewerId, logs, config, source) {
   if (inChannelOrThread(message, config.sarChannelId)) {
     // An S&R log MUST have been captured via messageCreate after cutover.
@@ -758,6 +773,7 @@ async function applyVerifiedLog(message, reviewerId, logs, config, source) {
     entry.approvedBy = reviewerId;
     entry.approvedAt = new Date().toISOString();
     entry.verificationSource = source;
+    flagManualDuplicate(entry, logs.sarRescues, 'sar', config);
     logs.sarRescues[message.id] = entry;
     return entry;
   }
@@ -780,6 +796,7 @@ async function applyVerifiedLog(message, reviewerId, logs, config, source) {
 
   const approved = approvedEntry(message, parsed, participants, reviewerId, config,
     eligibility, source);
+  flagManualDuplicate(approved, logs.guideExpeditions, 'guide', config);
   logs.guideExpeditions[message.id] = approved;
   return approved;
 }
@@ -963,6 +980,33 @@ function startStaffLogListener(client, options = {}) {
     return { ...entry };
   }
 
+  // Both preview and commit validate the archived roster and period.
+  // The commit shares the live listener's queue and never writes an
+  // independent payment adjustment that could be counted twice.
+  function prepareManualLog(input) {
+    const reportState = loadJson('weeklyStaffReports.json', () => ({ weeks: {} }), config.dataDir);
+    const week = reportState.weeks?.[input.weekKey];
+    if (!week || !week.posts?.[input.department]?.messageId) throw Error('Selected weekly report is unavailable.');
+    const logs = ensureLogObject(loadJson('stafflogs.json', emptyLogs, config.dataDir));
+    const entry = buildManualEntry({ ...input, week, config, sarRates: SAR_ROBUX });
+    const entries = input.department === 'guide' ? logs.guideExpeditions : logs.sarRescues;
+    if (entries[entry.messageId]) throw Error('This manual submission was already recorded.');
+    const duplicate = findMatchingEvent(entries, entry, input.department, { timezone: config.timezone });
+    if (duplicate) throw Error('An approved log already exists for this staff member and event minute: ' + duplicate.messageId);
+    return { logs, entries, entry };
+  }
+
+  function previewManualLog(input) {
+    return prepareManualLog(input).entry;
+  }
+
+  function addManualLog(input) {
+    const { logs, entries, entry } = prepareManualLog(input);
+    entries[entry.messageId] = entry;
+    persistDerived(logs, config);
+    return entry;
+  }
+
   function safe(handler) {
     return (...args) => Promise.resolve().then(() => handler(...args)).catch((err) =>
       console.error('[staffLogListener]', err));
@@ -984,7 +1028,9 @@ function startStaffLogListener(client, options = {}) {
   client.on('messageUpdate', safe(handlers.onMessageUpdate));
   client.on('messageDelete', safe(handlers.onMessageDelete));
 
-  return { ...handlers, refreshStatistics, refreshStatisticsQueued: serial(refreshStatistics), revokeLog: serial(revokeLog), config };
+  return { ...handlers, refreshStatistics, refreshStatisticsQueued: serial(refreshStatistics),
+    revokeLog: serial(revokeLog), previewManualLog, addManualLog: serial(addManualLog),
+    withLedgerLock: serial(async action => action()), config };
 }
 
 

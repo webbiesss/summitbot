@@ -77,7 +77,8 @@ function weeklyLogs(logs, department, period) {
   return Object.values(entries || {}).filter(e => e && isWithin(e, period) &&
     ['approved', 'removed'].includes(e.status) &&
     (department !== 'guide' || isLiveGuide(e)))
-    .sort((a, b) => (a.date || '').localeCompare(b.date || '') ||
+    .sort((a, b) => Number(Boolean(a.manual)) - Number(Boolean(b.manual)) ||
+      (a.manual && b.manual ? (a.postedAt || '').localeCompare(b.postedAt || '') : (a.date || '').localeCompare(b.date || '')) ||
       (a.postedAt || '').localeCompare(b.postedAt || '') ||
       String(a.messageId).localeCompare(String(b.messageId)));
 }
@@ -195,6 +196,7 @@ function syncWarnings(week, result, state) {
 }
 function mention(id) { return isId(id) ? `<@${id}>` : '(unknown)'; }
 function makeLink(entry) {
+  if (entry.manual) return null;
   if ([entry.guildId, entry.channelId, entry.messageId].every(isId)) {
     return `https://discord.com/channels/${entry.guildId}/${entry.channelId}/${entry.messageId}`;
   }
@@ -263,17 +265,19 @@ function summaryPages(dept, result) {
 }
 function formatLog(e, number, dept) {
   const link = makeLink(e);
-  const url = link ? `[Open log](${link})` : `Log ID: ${escapeText(e.messageId || 'unknown')} (link unavailable)`;
+  const url = e.manual ? `📝 Manual · added by ${mention(e.approvedBy)}` :
+    link ? `[Open log](${link})` : `Log ID: ${escapeText(e.messageId || 'unknown')} (link unavailable)`;
   const removed = e.status === 'removed';
   if (dept === 'guide') {
     const coHosts = (e.coHostIds || []).map(mention).join(', ') || 'N/A';
     return `**#${number}** ${removed ? '🚫 REMOVED' : '✅'} ${e.date} · ${url}\n` +
-      `Guide: ${mention(e.guideId)} · Co-Host: ${coHosts} · ${escapeText(e.mountain || 'No route').slice(0, 120)}`;
+      `Guide: ${mention(e.guideId)} · Co-Host: ${coHosts} · ${escapeText(e.mountain || 'No route').slice(0, 120)}` +
+      (e.manual ? ` · Climbers: ${e.verifiedClimberCount}\nReason: ${escapeText(e.manualReason).slice(0, 120)}` : '');
   }
   const kind = e.byType || {};
   return `**#${number}** ${removed ? '🚫 REMOVED' : '✅'} ${e.date} · ${url}\n` +
     `S&R: ${mention(e.onDutyId)} · ${escapeText(e.place || 'Unspecified location').slice(0, 60)} · Heal ${kind.heal?.length || 0} / Guide ${kind.guide?.length || 0} / Supply ${kind.supply?.length || 0}` +
-    ` · ${money(e.totalRobux)}`;
+    ` · ${money(e.totalRobux)}` + (e.manual ? `\nReason: ${escapeText(e.manualReason).slice(0, 120)}` : '');
 }
 function makeButtons(weekKey, dept, page, pages) {
   const row = new ActionRowBuilder().addComponents(
@@ -308,7 +312,7 @@ function render(dept, result, week, page = 0) {
       .setDescription(`**Period:** ${result.period.start} – ${result.period.end}\n` +
         `**Earned from approved logs:** ${money(gross)}\n` +
         `**Still unpaid from these logs:** ${money(due)}\n` +
-        '*Only verified-log base payouts are shown. Manual adjustments and Guide attendee bonuses not calculated are of right now. WIP*')
+        '*Approved Discord and manual log base payouts are included. Separate balance adjustments and Guide attendee bonuses are not included yet.*')
       .setFooter({ text: 'No automatic payout is performed.' }),
     new EmbedBuilder().setColor(0x3498db).setTitle(`Staff payments · Page ${page + 1}/${pages}`)
       .setDescription(list.join('\n') || 'No staff to display.')];
@@ -360,6 +364,7 @@ function startWeeklyStaffReports(client, { listener, pollMs = SETTINGS.pollMs, n
   }
   if (client.__weeklyStaffReportsStarted) return client.__weeklyStaffReportsStarted;
   const pending = new Map();
+  const menus = new Map();
   let busy = Promise.resolve();
   let lastRefreshedWeek = null;
   const serial = action => {
@@ -412,11 +417,15 @@ function startWeeklyStaffReports(client, { listener, pollMs = SETTINGS.pollMs, n
       week.roster = await newRoster(guild);
       saveState(state);
     }
-    const logs = readObject('stafflogs.json', () => ({ staff: {}, guideExpeditions: {}, sarRescues: {} }));
-    const result = buildWeek(logs, week);
-    // Apply exactly one warning per missed department quota, unless any
-    // non-removed inactivity notice or indefinite exemption overlaps the reporting week.
-    syncWarnings(week, result, state);
+    const calculate = () => {
+      const logs = readObject('stafflogs.json', () => ({ staff: {}, guideExpeditions: {}, sarRescues: {} }));
+      const result = buildWeek(logs, week);
+      // Serialize warning writes with live log writes to avoid stale JSON overwrites.
+      syncWarnings(week, result, state);
+      return result;
+    };
+    const result = typeof listener.withLedgerLock === 'function'
+      ? await listener.withLedgerLock(calculate) : calculate();
     for (const dept of ['guide', 'sar', 'payments']) {
       const channel = await client.channels.fetch(reportChannel(dept));
       if (!channel || typeof channel.send !== 'function') throw Error(`Report channel unavailable: ${dept}`);
@@ -488,17 +497,21 @@ function startWeeklyStaffReports(client, { listener, pollMs = SETTINGS.pollMs, n
     // Retry report edits interrupted after a senior removed an invalid log.
     const latest = getState();
     for (const week of Object.values(latest.weeks)) {
-      if (week.needsRefresh) await publishForDate(week.period.publishDate);
+      if (week.needsRefresh) {
+        if (typeof listener.refreshStatisticsQueued === 'function') await listener.refreshStatisticsQueued(now());
+        await publishForDate(week.period.publishDate);
+      }
     }
   }
   async function authorized(interaction) {
     if (!interaction.inGuild?.()) return false;
     const guild = interaction.guild;
     if (!guild) return false;
-    const member = await guild.members.fetch(interaction.user.id);
+    const member = await guild.members.fetch({ user: interaction.user.id, force: true });
     const required = await guild.roles.fetch(SETTINGS.seniorRoleId);
     if (!required) return false;
-    return member.roles.cache.has(required.id) || member.roles.highest.position >= required.position;
+    return member.roles.cache.has(required.id) || (typeof member.roles.highest.comparePositionTo === 'function'
+      ? member.roles.highest.comparePositionTo(required) >= 0 : member.roles.highest.position >= required.position);
   }
   function parseCustomId(id) {
     const x = String(id || '').split(':');
@@ -512,117 +525,238 @@ function startWeeklyStaffReports(client, { listener, pollMs = SETTINGS.pollMs, n
     if (!post || post.messageId !== messageId) return null;
     return { week, post };
   }
+  function inputRow(id, label, { placeholder, required = true, max = 100, paragraph = false } = {}) {
+    const input = new TextInputBuilder().setCustomId(id).setLabel(label)
+      .setStyle(paragraph ? TextInputStyle.Paragraph : TextInputStyle.Short)
+      .setRequired(required).setMaxLength(max);
+    if (placeholder) input.setPlaceholder(placeholder);
+    return new ActionRowBuilder().addComponents(input);
+  }
+  function additionModal(token, dept, period) {
+    const modal = new ModalBuilder().setCustomId(PREFIX + ':addform:' + token)
+      .setTitle(dept === 'guide' ? 'Add Guide expedition' : 'Add S&R operation');
+    const timeLabel = 'Date/time (' + (period.timezone || SCHEDULE.timezone) + ')';
+    const timeField = inputRow('dateTime', timeLabel.slice(0, 45), {
+      placeholder: period.start + ' 18:30 (YYYY-MM-DD HH:MM)', max: 16,
+    });
+    const reason = inputRow('reason', 'Reason / route / supporting evidence', {
+      placeholder: 'Explain why this missing log is being added.', max: 300, paragraph: true,
+    });
+    if (dept === 'guide') {
+      modal.addComponents(
+        inputRow('member', 'Guide (Discord ID or roster name)'),
+        inputRow('cohosts', 'Co-host IDs/names, comma separated', { required: false, max: 300, placeholder: 'Leave blank if none' }),
+        timeField,
+        inputRow('climbers', 'Total climbers INCLUDING host/co-hosts', { max: 4, placeholder: 'e.g. 8' }),
+        reason,
+      );
+    } else {
+      modal.addComponents(
+        inputRow('member', 'S&R member (Discord ID or roster name)'),
+        timeField,
+        inputRow('counts', 'Heal, Lost/Guide, Supply (unique counts)', { placeholder: 'e.g. 2, 1, 0 — highest type per person only', max: 40 }),
+        inputRow('place', 'Place of operation', { required: false, max: 100 }),
+        reason,
+      );
+    }
+    return modal;
+  }
+  function additionPreview(entry, dept) {
+    const lines = [
+      '**Confirm manual ' + (dept === 'guide' ? 'Guide expedition' : 'S&R operation') + '?**',
+      'Date/time: ' + entry.date + ' ' + entry.time,
+    ];
+    if (dept === 'guide') {
+      lines.push('Guide: ' + mention(entry.guideId), 'Co-host(s): ' + (entry.coHostIds.map(mention).join(', ') || 'None'),
+        'Total climbers: ' + entry.verifiedClimberCount + ' · Eligible attendees: ' + entry.eligibleAttendeeCount,
+        'Quota: +1 host / +0.5 per co-host',
+        'Base Robux: ' + entry.basePayments.map(p => mention(p.userId) + ' ' + money(p.robux)).join(', '),
+        'Attendee bonus is not calculated yet.');
+    } else {
+      lines.push('S&R: ' + mention(entry.onDutyId),
+        'Heal ' + entry.byType.heal.length + ' / Lost/Guide ' + entry.byType.guide.length + ' / Supply ' + entry.byType.supply.length,
+        'Quota: +' + entry.recipients.length + ' · Robux: ' + money(entry.totalRobux),
+        'Counts must be unique people, highest-paying rescue type only.');
+    }
+    lines.push('Reason: ' + escapeText(entry.manualReason),
+      '', 'Only add activity not already credited. Confirm to recalculate the selected weekly report and earnings.');
+    return lines.join('\n');
+  }
+  function matchingSession(map, token, interaction) {
+    const session = map.get(token);
+    if (!session || session.expires < Date.now() || session.by !== interaction.user.id ||
+        session.guildId !== (interaction.guildId || interaction.guild?.id)) return null;
+    return session;
+  }
+  function currentReport(session) {
+    return findReport(getState(), session.weekKey, session.dept, session.reportId);
+  }
+  function confirmationRow(token, kind) {
+    return new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setCustomId(PREFIX + ':confirm:' + token)
+        .setLabel(kind === 'add' ? 'Confirm addition' : 'Confirm removal')
+        .setStyle(kind === 'add' ? ButtonStyle.Success : ButtonStyle.Danger),
+      new ButtonBuilder().setCustomId(PREFIX + ':cancel:' + token).setLabel('Cancel')
+        .setStyle(ButtonStyle.Secondary),
+    );
+  }
   async function onInteraction(interaction) {
     const x = parseCustomId(interaction.customId);
     if (!x) return;
     try {
+      // Expired menus/confirmations cannot accumulate indefinitely.
+      for (const map of [menus, pending]) {
+        for (const [key, item] of map) if (item.expires < Date.now()) map.delete(key);
+      }
       if (interaction.isButton() && x[1] === 'page') {
         const [, , weekKey, dept, direction] = x;
-        const state = getState();
-        const match = findReport(state, weekKey, dept, interaction.message?.id);
-        if (!match) return interaction.reply({ content: 'This is an outdated report.', flags: MessageFlags.Ephemeral });
-        const logs = readObject('stafflogs.json', () => ({ staff: {}, guideExpeditions: {}, sarRescues: {} }));
-        const result = buildWeek(logs, match.week);
-        const visible = render(dept, result, match.week, (match.post.page || 0) + Number(direction));
-        match.post.page = visible.page;
-        await interaction.update(dept === 'payments' ? visible.payload : { ...visible.payload, attachments: [] });
-        saveState(state);
+        if (!['-1', '1'].includes(direction)) throw Error('Invalid page direction.');
+        await interaction.deferUpdate();
+        await serial(async () => {
+          const state = getState();
+          const match = findReport(state, weekKey, dept, interaction.message?.id);
+          if (!match) throw Error('This is an outdated report.');
+          const logs = readObject('stafflogs.json', () => ({ staff: {}, guideExpeditions: {}, sarRescues: {} }));
+          const result = buildWeek(logs, match.week);
+          const visible = render(dept, result, match.week, (match.post.page || 0) + Number(direction));
+          await interaction.editReply(dept === 'payments' ? visible.payload : { ...visible.payload, attachments: [] });
+          match.post.page = visible.page;
+          saveState(state);
+        });
         return;
       }
       if (interaction.isButton() && x[1] === 'manage') {
         const [, , weekKey, dept] = x;
-        const state = getState();
-        if (!findReport(state, weekKey, dept, interaction.message?.id)) {
-          return interaction.reply({ content: 'This report is no longer available.', flags: MessageFlags.Ephemeral });
+        if (!['guide', 'sar'].includes(dept) || !findReport(getState(), weekKey, dept, interaction.message?.id)) {
+          return interaction.reply({ content: 'This quota report is no longer available.', flags: MessageFlags.Ephemeral });
         }
         if (!(await authorized(interaction))) {
-          return interaction.reply({ content: 'Only Senior staff or higher may remove logs.', flags: MessageFlags.Ephemeral });
+          return interaction.reply({ content: 'Only Senior staff or higher may manage logs.', flags: MessageFlags.Ephemeral });
         }
-        const modal = new ModalBuilder().setCustomId(`${PREFIX}:form:${weekKey}:${dept}`)
-          .setTitle('Remove verified log');
+        const token = crypto.randomBytes(9).toString('hex');
+        menus.set(token, { weekKey, dept, reportId: interaction.message.id, by: interaction.user.id,
+          guildId: interaction.guildId || interaction.guild?.id, stage: 'menu', expires: Date.now() + 300_000 });
+        return interaction.reply({
+          content: '**Manage ' + (dept === 'guide' ? 'Guide' : 'S&R') + ' logs**\nChoose whether to add a missing operation or remove an invalid log.',
+          components: [new ActionRowBuilder().addComponents(
+            new ButtonBuilder().setCustomId(PREFIX + ':add:' + token).setLabel('Add log').setStyle(ButtonStyle.Success),
+            new ButtonBuilder().setCustomId(PREFIX + ':remove:' + token).setLabel('Remove log').setStyle(ButtonStyle.Danger),
+          )], flags: MessageFlags.Ephemeral,
+        });
+      }
+      if (interaction.isButton() && ['add', 'remove'].includes(x[1])) {
+        const token = x[2], mode = x[1];
+        const session = matchingSession(menus, token, interaction);
+        const match = session && currentReport(session);
+        if (!session || session.stage !== 'menu' || !match || !(await authorized(interaction))) {
+          return interaction.reply({ content: 'This menu expired or you no longer have permission.', flags: MessageFlags.Ephemeral });
+        }
+        if (session.stage !== 'menu') throw Error('This menu has already been used.');
+        session.stage = mode;
+        if (mode === 'add') {
+          if (typeof listener.previewManualLog !== 'function' || typeof listener.addManualLog !== 'function') {
+            throw Error('The staff log listener needs to be updated before adding logs.');
+          }
+          return interaction.showModal(additionModal(token, session.dept, match.week.period));
+        }
+        const modal = new ModalBuilder().setCustomId(PREFIX + ':removeform:' + token).setTitle('Remove verified log');
         modal.addComponents(
-          new ActionRowBuilder().addComponents(new TextInputBuilder()
-            .setCustomId('number').setLabel('Log number (from report)')
-            .setPlaceholder('e.g. 12').setStyle(TextInputStyle.Short).setRequired(true).setMaxLength(6)),
-          new ActionRowBuilder().addComponents(new TextInputBuilder()
-            .setCustomId('reason').setLabel('Removal reason')
-            .setPlaceholder('Why was this log invalid?').setStyle(TextInputStyle.Paragraph)
-            .setRequired(true).setMaxLength(300)),
+          inputRow('number', 'Log number (from report)', { placeholder: 'e.g. 12', max: 6 }),
+          inputRow('reason', 'Removal reason', { paragraph: true, max: 300 }),
         );
         return interaction.showModal(modal);
       }
-      if (interaction.isModalSubmit() && x[1] === 'form') {
-        const [, , weekKey, dept] = x;
-        if (!(await authorized(interaction))) {
-          return interaction.reply({ content: 'Permission denied.', flags: MessageFlags.Ephemeral });
+      if (interaction.isModalSubmit() && ['addform', 'removeform'].includes(x[1])) {
+        const token = x[2], kind = x[1] === 'addform' ? 'add' : 'remove';
+        const session = matchingSession(menus, token, interaction);
+        if (!session || session.stage !== kind || !currentReport(session)) {
+          return interaction.reply({ content: 'This form expired or the report is no longer available.', flags: MessageFlags.Ephemeral });
         }
-        const numberRaw = interaction.fields.getTextInputValue('number').trim();
-        if (!/^[1-9]\d{0,5}$/.test(numberRaw)) {
-          return interaction.reply({ content: 'Enter a positive log number.', flags: MessageFlags.Ephemeral });
+        menus.delete(token);
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        if (!(await authorized(interaction))) return interaction.editReply('Permission denied.');
+        const task = { ...session, kind, expires: Date.now() + 120_000 };
+        const field = name => interaction.fields.getTextInputValue(name).trim();
+        let content;
+        if (kind === 'add') {
+          const fields = { member: field('member'), dateTime: field('dateTime'), reason: field('reason') };
+          if (session.dept === 'guide') {
+            fields.cohosts = field('cohosts');
+            fields.climbers = field('climbers');
+          } else {
+            fields.counts = field('counts');
+            fields.place = field('place');
+          }
+          task.input = { department: session.dept, weekKey: session.weekKey,
+            fields, actorId: interaction.user.id, operationId: token };
+          const entry = listener.previewManualLog(task.input);
+          content = additionPreview(entry, session.dept);
+        } else {
+          const numberRaw = field('number');
+          if (!/^[1-9]\d{0,5}$/.test(numberRaw)) throw Error('Enter a positive log number.');
+          const match = currentReport(session);
+          if (!match) throw Error('Weekly report not found.');
+          const logs = readObject('stafflogs.json', () => ({ staff: {}, guideExpeditions: {}, sarRescues: {} }));
+          const entry = weeklyLogs(logs, session.dept, match.week.period)[Number(numberRaw) - 1];
+          if (!entry || entry.status !== 'approved') throw Error('That log does not exist or is already removed.');
+          task.messageId = entry.messageId;
+          task.number = Number(numberRaw);
+          task.reason = cleanReason(field('reason'));
+          content = '**Remove ' + session.dept.toUpperCase() + ' log #' + numberRaw + '?**\n' +
+            (makeLink(entry) || (entry.manual ? 'Manual entry · ' + entry.date + ' ' + entry.time + ' · ' + mention(entry.guideId || entry.onDutyId) : entry.messageId)) +
+            '\nReason: ' + escapeText(task.reason) + '\n\nThis will recalculate affected quotas and unpaid payouts.';
         }
-        const reason = cleanReason(interaction.fields.getTextInputValue('reason'));
-        const week = getState().weeks?.[weekKey];
-        if (!week || !['guide', 'sar'].includes(dept)) {
-          return interaction.reply({ content: 'Weekly report not found.', flags: MessageFlags.Ephemeral });
-        }
-        const logs = readObject('stafflogs.json', () => ({ staff: {}, guideExpeditions: {}, sarRescues: {} }));
-        const entry = weeklyLogs(logs, dept, week.period)[Number(numberRaw) - 1];
-        if (!entry || entry.status !== 'approved') {
-          return interaction.reply({ content: 'That log does not exist or is already removed.', flags: MessageFlags.Ephemeral });
-        }
-        const token = crypto.randomBytes(9).toString('hex');
-        pending.set(token, { weekKey, dept, messageId: entry.messageId,
-          number: Number(numberRaw), reason, by: interaction.user.id, expires: Date.now() + 120_000 });
-        const confirmation = new ActionRowBuilder().addComponents(
-          new ButtonBuilder().setCustomId(`${PREFIX}:confirm:${token}`).setLabel('Confirm removal')
-            .setStyle(ButtonStyle.Danger),
-          new ButtonBuilder().setCustomId(`${PREFIX}:cancel:${token}`).setLabel('Cancel')
-            .setStyle(ButtonStyle.Secondary),
-        );
-        return interaction.reply({
-          content: `**Remove ${dept.toUpperCase()} log #${numberRaw}?**\n${makeLink(entry) || entry.messageId}\n` +
-            `Reason: ${escapeText(reason)}\n\nThis will recalculate affected quotas and unpaid payouts.`,
-          components: [confirmation], flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] },
-        });
+        pending.set(token, task);
+        return interaction.editReply({ content, components: [confirmationRow(token, kind)], allowedMentions: { parse: [] } });
       }
       if (interaction.isButton() && ['confirm', 'cancel'].includes(x[1])) {
-        const token = x[2], action = x[1];
-        const task = pending.get(token);
-        if (!task || task.expires < Date.now() || task.by !== interaction.user.id) {
-          return interaction.reply({ content: 'This confirmation expired or belongs to another staff member.', flags: MessageFlags.Ephemeral });
-        }
+        const token = x[2];
+        const task = matchingSession(pending, token, interaction);
+        if (!task) return interaction.reply({ content: 'This confirmation expired or belongs to another staff member.', flags: MessageFlags.Ephemeral });
         pending.delete(token);
-        if (action === 'cancel') return interaction.update({ content: 'Removal cancelled.', components: [] });
-        if (!(await authorized(interaction))) {
-          return interaction.update({ content: 'Permission denied. Nothing was removed.', components: [] });
-        }
+        if (x[1] === 'cancel') return interaction.update({ content: 'Cancelled. No changes saved.', components: [] });
         await interaction.deferUpdate();
         await serial(async () => {
-          // Recheck current report and record at confirmation, not only modal creation.
+          // Recheck permissions immediately before writing, after waiting for the queue.
+          if (!(await authorized(interaction))) throw Error('Permission denied. Nothing was changed.');
           const state = getState();
-          const week = state.weeks?.[task.weekKey];
-          if (!week) throw Error('Report was removed.');
-          const current = readObject('stafflogs.json', () => ({ staff: {}, guideExpeditions: {}, sarRescues: {} }));
-          const entry = weeklyLogs(current, task.dept, week.period).find(e => e.messageId === task.messageId);
-          if (!entry || entry.status !== 'approved') throw Error('Log is already removed or no longer valid.');
-          await listener.revokeLog({ department: task.dept, messageId: task.messageId,
+          const match = findReport(state, task.weekKey, task.dept, task.reportId);
+          if (!match) throw Error('Report is no longer available.');
+          const week = match.week;
+          if (task.kind === 'add') {
+            // Validate again before recording the refresh marker. If a write
+            // is interrupted, the scheduler retries from the durable ledger.
+            listener.previewManualLog(task.input);
+          } else {
+            const current = readObject('stafflogs.json', () => ({ staff: {}, guideExpeditions: {}, sarRescues: {} }));
+            const entry = weeklyLogs(current, task.dept, week.period).find(e => e.messageId === task.messageId);
+            if (!entry || entry.status !== 'approved') throw Error('Log is already removed or no longer valid.');
+          }
+          week.needsRefresh = true;
+          saveState(state);
+          if (task.kind === 'add') await listener.addManualLog(task.input);
+          else await listener.revokeLog({ department: task.dept, messageId: task.messageId,
             actorId: interaction.user.id, reason: task.reason });
-          const refreshedState = getState();
-          refreshedState.weeks[task.weekKey].needsRefresh = true;
-          saveState(refreshedState);
           try {
             await publishForDate(week.period.publishDate);
           } catch (refreshError) {
-            throw new Error('Log was removed and payout totals recalculated, but the report message ' +
-              'could not be refreshed. The scheduler will retry. Cause: ' + refreshError.message);
+            throw Error('Log was ' + (task.kind === 'add' ? 'added' : 'removed') +
+              ' and earnings recalculated, but report refresh failed. The scheduler will retry. ' + refreshError.message);
           }
         });
-        return interaction.editReply({ content: `✅ Removed ${task.dept.toUpperCase()} log #${task.number}. ` +
-          'Weekly quota, warnings and payment reports were recalculated.', components: [] });
+        return interaction.editReply({
+          content: (task.kind === 'add' ? '✅ Added manual ' + task.dept.toUpperCase() + ' log. '
+            : '✅ Removed ' + task.dept.toUpperCase() + ' log #' + task.number + '. ') +
+            'Weekly quotas, warnings and payment reports were recalculated.', components: [],
+        });
       }
     } catch (error) {
       console.error('[weeklyReports] Interaction failed:', error);
-      if (interaction.deferred || interaction.replied) {
+      if (x[1] === 'page' && (interaction.deferred || interaction.replied)) {
+        // Do not replace a public report with an error or strip its buttons.
+        await interaction.followUp({ content: `Operation failed: ${String(error.message).slice(0, 300)}`,
+          flags: MessageFlags.Ephemeral }).catch(() => {});
+      } else if (interaction.deferred || interaction.replied) {
         await interaction.editReply({ content: `Operation failed: ${String(error.message).slice(0, 300)}`, components: [] }).catch(() => {});
       } else {
         await interaction.reply({ content: `Operation failed: ${String(error.message).slice(0, 300)}`,
