@@ -14,7 +14,6 @@ const crypto = require('node:crypto');
 const {
   EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle,
   ModalBuilder, TextInputBuilder, TextInputStyle, MessageFlags,
-  AttachmentBuilder,
 } = require('discord.js');
 const inactivityStore = require('./inactivityStore');
 const warningStore = require('./warningStore');
@@ -307,7 +306,6 @@ function render(dept, result, week, page = 0) {
     : Math.max(summaries.length, logPages.length);
   page = Math.min(Math.max(0, page), pages - 1);
   let embeds;
-  let attachment = null;
   if (isPayment) {
     const gross = data.reduce((n, p) => n + p.total, 0);
     const due = data.reduce((n, p) => n + p.unpaid, 0);
@@ -321,8 +319,6 @@ function render(dept, result, week, page = 0) {
       .setFooter({ text: 'No automatic payout is performed.' }),
     new EmbedBuilder().setColor(0x3498db).setTitle(`Staff payments · Page ${page + 1}/${pages}`)
       .setDescription(list.join('\n') || 'No staff to display.')];
-    attachment = `STAFF PAYMENTS ${result.period.start} – ${result.period.end}\n` +
-      data.map(p => `${p.id} | Guide ${p.guide} | S&R ${p.sar} | Total ${p.total} | Unpaid log-derived ${p.unpaid}`).join('\n');
   } else {
     const title = dept === 'guide' ? '🧭 Guide weekly quota report' : '⛑️ S&R weekly quota report';
     // A shared page control makes both full rosters and all logs reachable.
@@ -336,21 +332,16 @@ function render(dept, result, week, page = 0) {
       .setTitle('Verified logs · Page ' + (logPage + 1) + '/' + logPages.length)
       .setDescription(logPages[logPage] || 'No approved logs recorded for this week.')
       .setFooter({ text: data.length ? '#1–#' + data.length + ' · Numbering remains stable after removals.' : 'No logs.' })];
-    // Guide and S&R reports intentionally have no file attachment.
   }
   return { page, payload: {
     embeds, components: makeButtons(week.period.start, dept, page, pages),
     allowedMentions: { parse: [] },
-  }, attachment };
+  }, attachment: null };
 }
 function reportPayload(dept, rendered, period, editing = false) {
-  if (dept !== 'payments') {
-    // Explicitly remove previous attachments when editing old quota reports.
-    return editing ? { ...rendered.payload, attachments: [] } : rendered.payload;
-  }
-  const files = [new AttachmentBuilder(Buffer.from(rendered.attachment + '\n', 'utf8'),
-    { name: 'payments_report_' + period.start + '.txt' })];
-  return { ...rendered.payload, ...(editing ? { attachments: [] } : {}), files };
+  // All weekly reports are embed-only. Clear legacy attachments on edits.
+  // Keep the existing helper signature for callers and tests.
+  return editing ? { ...rendered.payload, attachments: [] } : rendered.payload;
 }
 function reportChannel(dept) {
   return dept === 'guide' ? SETTINGS.guideChannelId :
@@ -633,7 +624,7 @@ function startWeeklyStaffReports(client, { listener, pollMs = SETTINGS.pollMs, n
           const logs = readObject('stafflogs.json', () => ({ staff: {}, guideExpeditions: {}, sarRescues: {} }));
           const result = buildWeek(logs, match.week);
           const visible = render(dept, result, match.week, (match.post.page || 0) + Number(direction));
-          await interaction.editReply(dept === 'payments' ? visible.payload : { ...visible.payload, attachments: [] });
+          await interaction.editReply(reportPayload(dept, visible, match.week.period, true));
           match.post.page = visible.page;
           saveState(state);
         });
