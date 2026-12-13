@@ -312,7 +312,7 @@ function render(dept, result, week, page = 0) {
     const gross = data.reduce((n, p) => n + p.total, 0);
     const due = data.reduce((n, p) => n + p.unpaid, 0);
     const list = data.slice(page * SETTINGS.pageSize, (page + 1) * SETTINGS.pageSize)
-      .map(p => `${mention(p.id)} — **${money(p.total)}** (Guide ${money(p.guide)}, S&R ${money(p.sar)}; unpaid from these logs: ${money(p.unpaid)})`);
+      .map(p => `${mention(p.id)} — **${money(p.total)}**`);
     embeds = [new EmbedBuilder().setColor(0x3498db).setTitle('💰 Staff weekly payment report')
       .setDescription(`**Period:** ${result.period.start} – ${result.period.end}\n` +
         `**Earned from approved logs:** ${money(gross)}\n` +
