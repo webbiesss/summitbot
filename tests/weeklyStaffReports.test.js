@@ -81,3 +81,45 @@ test('Empty quota reports still show both embeds and disabled navigation', () =>
   assert.equal(buttons[0].disabled, true);
   assert.equal(buttons[1].disabled, true);
 });
+
+
+test('Payment rows display only the staff mention and combined earned Robux', () => {
+  const result = fixture();
+  result.payments = [
+    { id: id(1), total: 15, guide: 15, sar: 0, unpaid: 15 },
+    { id: id(2), total: 12.5, guide: 9.5, sar: 3, unpaid: 3 },
+    { id: id(3), total: 0, guide: 0, sar: 0, unpaid: 0 },
+  ];
+  const before = JSON.stringify(result);
+  const rendered = render('payments', result, { period: result.period });
+  const [summary, staff] = rendered.payload.embeds.map(e => e.toJSON());
+  assert.equal(staff.description, [
+    '<@' + id(1) + '> — **15 R$**',
+    '<@' + id(2) + '> — **12.5 R$**',
+    '<@' + id(3) + '> — **0 R$**',
+  ].join('\n'));
+  assert.match(summary.description, /Earned from approved logs:\*\* 27\.5 R\$/);
+  assert.match(summary.description, /Still unpaid from these logs:\*\* 18 R\$/);
+  assert.match(rendered.attachment, /Guide 9\.5 \| S&R 3 \| Total 12\.5 \| Unpaid log-derived 3/);
+  assert.equal(JSON.stringify(result), before);
+});
+test('Simplified payment rows preserve pagination and include every staff member', () => {
+  const result = fixture();
+  result.payments = Array.from({ length: 23 }, (_, i) => ({
+    id: id(i + 1), total: 23 - i + 0.5, guide: 23 - i + 0.5, sar: 0, unpaid: 0,
+  }));
+  const seen = [];
+  for (let page = 0; page < 3; page++) {
+    const rendered = render('payments', result, { period: result.period }, page);
+    const staff = rendered.payload.embeds[1].toJSON();
+    assert.equal(staff.title, 'Staff payments · Page ' + (page + 1) + '/3');
+    for (const line of staff.description.split('\n')) {
+      assert.match(line, /^<@\d+> — \*\*\d+(?:\.\d+)? R\$\*\*$/);
+      seen.push(line.match(/<@(\d+)>/)[1]);
+    }
+    const buttons = rendered.payload.components[0].toJSON().components;
+    assert.equal(buttons[0].disabled, page === 0);
+    assert.equal(buttons[1].disabled, page === 2);
+  }
+  assert.deepEqual(seen, result.payments.map(p => p.id));
+});
