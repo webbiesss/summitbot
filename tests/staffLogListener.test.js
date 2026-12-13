@@ -436,3 +436,93 @@ test('previously imported approved date-free historical ledger survives statisti
   assert.equal(logs.staff[HOST].guide.hosted.week, 0);
   assert.equal(payments.staff[HOST].currentWeekDue, 0);
 });
+
+test('HR can self-approve, lower verification role cannot self-approve', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'summitbot-self-approval-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const guild = mockGuild();
+  const lowerRole = { id: '100000000000000025', position: 10 };
+  guild.roles.cache.set(lowerRole.id, lowerRole);
+  const host = guild.members.cache.get(HOST);
+  host.roles.cache.set(lowerRole.id, lowerRole);
+  host.roles.highest = lowerRole;
+  const listener = startStaffLogListener(new EventEmitter(), {
+    dataDir: dir, approvalEmojis: ['✅'], minimumApprovalRoleId: lowerRole.id,
+    minimumSelfApprovalRoleId: SENIOR_ROLE,
+  });
+  const own = makeMessage(guild, '200000000000000011',
+    'Guide: <@' + HOST + '>\nCo-Host: N/A\nDate / Time: 12/12/2026\nMountain / Route: Everest');
+  await listener.onMessageCreate(own);
+  await listener.onReactionAdd(reaction(own), { id: HOST, bot: false });
+  assert.equal(read(dir, 'stafflogs.json').guideExpeditions[own.id].status, 'pending');
+
+  const hr = makeMessage(guild, '200000000000000012',
+    'Guide: <@' + MOD + '>\nCo-Host: N/A\nDate / Time: 12/12/2026\nMountain / Route: Everest', MOD);
+  await listener.onMessageCreate(hr);
+  await listener.onReactionAdd(reaction(hr), { id: MOD, bot: false });
+  assert.equal(read(dir, 'stafflogs.json').guideExpeditions[hr.id].approvedBy, MOD);
+
+  const other = makeMessage(guild, '200000000000000013',
+    'Guide: <@' + MOD + '>\nCo-Host: N/A\nDate / Time: 12/12/2026\nMountain / Route: Everest', MOD);
+  await listener.onMessageCreate(other);
+  await listener.onReactionAdd(reaction(other), { id: HOST, bot: false });
+  assert.equal(read(dir, 'stafflogs.json').guideExpeditions[other.id].approvedBy, HOST);
+  await listener.onReactionAdd(reaction(hr), { id: MOD, bot: false });
+  assert.equal(read(dir, 'stafflogs.json').staff[MOD].guide.hosted.allTime, 2);
+});
+
+test('self-approval switch can still be disabled', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'summitbot-no-self-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const listener = startStaffLogListener(new EventEmitter(), {
+    dataDir: dir, approvalEmojis: ['✅'], allowAuthorToApproveOwnLog: false,
+  });
+  const msg = makeMessage(mockGuild(), '200000000000000014',
+    'Guide: <@' + MOD + '>\nCo-Host: N/A\nDate / Time: 12/12/2026\nMountain / Route: Everest', MOD);
+  await listener.onMessageCreate(msg);
+  await listener.onReactionAdd(reaction(msg), { id: MOD, bot: false });
+  assert.equal(read(dir, 'stafflogs.json').guideExpeditions[msg.id].status, 'pending');
+});
+
+test('recovery previews then credits a previously missed live HR approval only once', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'summitbot-approval-recovery-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const guild = mockGuild();
+  const listener = startStaffLogListener(new EventEmitter(), {
+    dataDir: dir, approvalEmojis: ['✅'], allowAuthorToApproveOwnLog: false,
+  });
+  const msg = makeMessage(guild, '200000000000000015',
+    'Guide: <@' + MOD + '>\nCo-Host: N/A\nDate / Time: 12/12/2026\nMountain / Route: Everest', MOD);
+  msg.reactions = { cache: new Map([['✅', {
+    emoji: { name: '✅' }, users: { async fetch() { return new Map([[MOD, { id: MOD }]]); } },
+  }]]) };
+  await listener.onMessageCreate(msg);
+  await listener.onReactionAdd(reaction(msg), { id: MOD, bot: false });
+  assert.equal(read(dir, 'stafflogs.json').guideExpeditions[msg.id].status, 'pending');
+  const client = { channels: { async fetch() {
+    return { messages: { async fetch() { return msg; } } };
+  } } };
+  const { recoverStaffApprovals } = require('../staff/staffLogListener');
+  const opts = { dataDir: dir, approvalEmojis: ['✅'] };
+  const report = { weeks: { '2026-12-06': {
+    period: { start: '2026-12-06', end: '2026-12-12', publishDate: '2026-12-13' },
+  } } };
+  fs.writeFileSync(path.join(dir, 'weeklyStaffReports.json'), JSON.stringify(report));
+  const before = fs.readFileSync(path.join(dir, 'stafflogs.json'), 'utf8');
+  const preview = await recoverStaffApprovals(client, opts);
+  assert.equal(preview.approved, 1);
+  assert.equal(preview.live, 1);
+  assert.equal(preview.recovered[0].selfApproved, true);
+  assert.equal(fs.readFileSync(path.join(dir, 'stafflogs.json'), 'utf8'), before);
+  assert.equal(read(dir, 'weeklyStaffReports.json').weeks['2026-12-06'].needsRefresh, undefined);
+  const result = await recoverStaffApprovals(client, { ...opts, dryRun: false });
+  assert.equal(result.approved, 1);
+  const logs = read(dir, 'stafflogs.json');
+  assert.equal(logs.guideExpeditions[msg.id].paymentEligibility, 'live');
+  assert.equal(logs.guideExpeditions[msg.id].verificationSource, 'recovered_reaction');
+  assert.equal(logs.guideExpeditions[msg.id].basePayments[0].robux, 5);
+  assert.equal(logs.staff[MOD].guide.hosted.allTime, 1);
+  assert.equal(read(dir, 'weeklyStaffReports.json').weeks['2026-12-06'].needsRefresh, true);
+  assert.equal((await recoverStaffApprovals(client, { ...opts, dryRun: false })).approved, 0);
+  assert.equal(read(dir, 'stafflogs.json').staff[MOD].guide.hosted.allTime, 1);
+});
