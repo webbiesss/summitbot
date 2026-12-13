@@ -16,6 +16,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { SCHEDULE, weekStart, counterContext, entryWeek, isWithin } = require('./weeklySchedule');
 const { buildManualEntry, findMatchingEvent } = require('./manualStaffLogs');
+const { DEFAULT_RATE, DEFAULT_LIMIT, parseInclusiveClimbers, allocateGuideBonuses, bonusItems } = require('./guideAttendeeBonus');
 
 const DEFAULT_CONFIG = Object.freeze({
   guideChannelId: '795373221322686466',
@@ -31,6 +32,9 @@ const DEFAULT_CONFIG = Object.freeze({
   guideCoHostPoints: 0.5,
   guideHostBaseRobux: 5,
   guideCoHostBaseRobux: 3,
+  // Per host, first three expeditions with positive verified inclusive attendance each Pacific calendar month.
+  guideAttendeeBonusRobux: DEFAULT_RATE,
+  guideAttendeeBonusExpeditionsPerMonth: DEFAULT_LIMIT,
   // Historical import is intentionally statistics-only, never payable.
   // If a Guide name is not a Discord mention, add an exact name -> Discord user ID.
   // Example: { 'RobloxUsername': '123456789012345678' }
@@ -85,6 +89,7 @@ function parseGuideLog(content) {
   const dateTimeRaw = field(content, /^Date\s*(?:\/|&|and)\s*Time\s*:\s*(.*)$/i);
   const mountain = field(content, /^(?:Mountain\s*\/\s*Route|Mountain|Route)\s*:\s*(.*)$/i);
   const verifiedClimbers = field(content, /^Verified\s+(?:Climbers|Attendees)\s*:\s*(.*)$/i);
+  const climbersRaw = field(content, /^Climbers\s*(?:\(\s*n\s*\))?\s*:\s*(.*)$/i);
   const result = field(content, /^Expedition\s+Result\s*:\s*(.*)$/i);
   const date = parseEventDate(dateTimeRaw);
   const timeMatch = dateTimeRaw.match(/\b([01]?\d|2[0-3]):([0-5]\d)\b/);
@@ -97,7 +102,7 @@ function parseGuideLog(content) {
   if (!mountain) issues.push('Missing Mountain / Route.');
 
   return { guideRaw: guide, coHostsRaw: coHosts, dateTimeRaw, date, time,
-    mountain, result, verifiedClimbersRaw: verifiedClimbers, issues };
+    mountain, result, verifiedClimbersRaw: verifiedClimbers, climbersRaw, issues };
 }
 
 /**
@@ -297,6 +302,8 @@ function identityKey(name, message, config) {
 }
 
 function parseAttendees(parsed, message, config, hostId, coHostIds) {
+  const inclusive = parseInclusiveClimbers(parsed.climbersRaw, hostId, coHostIds);
+  if (inclusive) return inclusive;
   const raw = String(parsed.verifiedClimbersRaw || '').trim();
   if (!raw || /^(?:n\/?a|none|unknown|see (?:attached|screenshot|image)|\[.*\])$/i.test(raw)) {
     return { verifiedClimberCount: null, eligibleAttendeeCount: null,
@@ -320,7 +327,7 @@ function parseAttendees(parsed, message, config, hostId, coHostIds) {
   }
   const attendees = [...people.entries()].filter(([key]) => !blocked.has(key));
   // Names may be plain Roblox names and not resolvable to Discord IDs.
-  // Keep the list auditable and do NOT award bonuses in this module.
+  // Keep legacy roster evidence auditable; an inclusive numeric count is required for automatic bonuses.
   return { verifiedClimberCount: people.size, eligibleAttendeeCount: attendees.length,
     eligibleAttendees: attendees.map(([key, name]) => ({ key, name })),
     attendeeCountStatus: 'parsed_unverified',
@@ -588,6 +595,7 @@ function approvedEntry(message, parsed, participants, approvedBy, config, paymen
 function updateCountersAndPayments(logs, payments, config, now = new Date()) {
   // Approved expedition ledger is the source of truth. Rebuilding is idempotent.
   ensureLogObject(logs);
+  allocateGuideBonuses(logs.guideExpeditions, config);
   payments.staff ||= {};
   const today = localDate(now, config.timezone);
   const context = counterContext(loadJson('weeklyStaffReports.json', () => ({ weeks: {} }), config.dataDir), now);
@@ -600,6 +608,7 @@ function updateCountersAndPayments(logs, payments, config, now = new Date()) {
       hosted: { week: 0, month: 0, allTime: 0 },
       coHosted: { week: 0, month: 0, allTime: 0 },
       guideBaseByWeek: {}, guideBaseByMonth: {}, unpaidBaseByWeek: {}, allTimeBase: 0,
+      bonusByWeek: {}, bonusByMonth: {}, unpaidBonusByWeek: {}, allTimeBonus: 0, bonusCountByMonth: {},
     });
     return stats.get(id);
   }
@@ -639,6 +648,14 @@ function updateCountersAndPayments(logs, payments, config, now = new Date()) {
         (expedition.basePayments?.find((p) => p.userId === id && p.role === 'cohost')?.robux
           ?? config.guideCoHostBaseRobux), 'cohost');
     }
+    for (const bonus of bonusItems(expedition)) {
+      const s = person(bonus.userId);
+      s.bonusByWeek[w] = (s.bonusByWeek[w] || 0) + bonus.robux;
+      s.bonusByMonth[bonus.month] = (s.bonusByMonth[bonus.month] || 0) + bonus.robux;
+      s.bonusCountByMonth[bonus.month] = (s.bonusCountByMonth[bonus.month] || 0) + 1;
+      s.allTimeBonus += bonus.robux;
+      if (bonus.status === 'unpaid') s.unpaidBonusByWeek[w] = (s.unpaidBonusByWeek[w] || 0) + bonus.robux;
+    }
   }
 
   // Retain warnings and S&R fields. Only Guide summary fields are rebuilt.
@@ -661,7 +678,7 @@ function updateCountersAndPayments(logs, payments, config, now = new Date()) {
     payments.staff[id] ||= {};
     const payment = payments.staff[id];
     const oldContribution = Number(payment.guideListener?.currentWeekContribution || 0);
-    const newContribution = s.unpaidBaseByWeek[currentWeek] || 0;
+    const newContribution = (s.unpaidBaseByWeek[currentWeek] || 0) + (s.unpaidBonusByWeek[currentWeek] || 0);
     // Subtract our LAST contribution before adding the newly rebuilt one.
     // This avoids duplicate credits on restarts and preserves other payout sources.
     payment.currentWeekDue = Number(((Number(payment.currentWeekDue) || 0) -
@@ -674,7 +691,13 @@ function updateCountersAndPayments(logs, payments, config, now = new Date()) {
       baseRobuxByMonth: s.guideBaseByMonth,
       unpaidBaseRobuxByWeek: s.unpaidBaseByWeek,
       period: { weekStart: currentWeek, month: currentMonth },
-      attendeeBonus: 'not_calculated',
+      attendeeBonus: 'calculated',
+      attendeeBonusRobuxAllTime: s.allTimeBonus,
+      attendeeBonusRobuxByWeek: s.bonusByWeek,
+      attendeeBonusRobuxByMonth: s.bonusByMonth,
+      unpaidAttendeeBonusRobuxByWeek: s.unpaidBonusByWeek,
+      bonusExpeditionsByMonth: s.bonusCountByMonth,
+      totalRobuxAllTime: s.allTimeBase + s.allTimeBonus,
       finalized: false,
     };
   }
@@ -710,6 +733,7 @@ function makePending(message, parsed) {
     guideRaw: parsed?.guideRaw || null,
     coHostsRaw: parsed?.coHostsRaw || null,
     verifiedClimbersRaw: parsed?.verifiedClimbersRaw || null,
+    climbersRaw: parsed?.climbersRaw || null,
     result: parsed?.result || null,
     verifiedClimberCount: null,
     eligibleAttendeeCount: null,
@@ -997,7 +1021,10 @@ function startStaffLogListener(client, options = {}) {
   }
 
   function previewManualLog(input) {
-    return prepareManualLog(input).entry;
+    const { logs, entries, entry } = prepareManualLog(input);
+    entries[entry.messageId] = entry;
+    if (input.department === 'guide') allocateGuideBonuses(logs.guideExpeditions, config);
+    return entry;
   }
 
   function addManualLog(input) {
