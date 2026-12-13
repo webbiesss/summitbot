@@ -112,7 +112,7 @@ test('only authorized verification counts; Guide + Co-Host each credited once', 
   assert.equal(firstPayments.staff[HOST].currentWeekDue, 5);
   assert.equal(firstPayments.staff[COHOST].currentWeekDue, 3);
   assert.equal(firstPayments.staff[HOST].robuxPaid, 0);
-  assert.equal(firstPayments.staff[HOST].guideListener.attendeeBonus, 'not_calculated');
+  assert.equal(firstPayments.staff[HOST].guideListener.attendeeBonus, 'calculated');
 
   // Duplicate reaction or restart must NOT double-pay.
   await listener.onReactionAdd(reaction(message), { id: MOD, bot: false });

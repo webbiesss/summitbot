@@ -149,7 +149,8 @@ test('Manage log workflow saves confirmed additions, reverses strikes and suppor
   assert.equal(saved.staff[host].sar.rescues.allTime, 6);
   assert.equal(read('staffpayments.json').staff[host].sarListener.baseRobuxByWeek[period.start], 19);
   const result = buildWeek(saved, week);
-  assert.equal(result.payments.find(p => p.id === host).total, 29);
+  // Two hosted expeditions with six eligible attendees each add 6 R$.
+  assert.equal(result.payments.find(p => p.id === host).total, 35);
   assert.match(render('guide', result, week).payload.embeds[1].toJSON().description, /Manual/);
 
   // A real Guide log later receives a valid approval for the same event.

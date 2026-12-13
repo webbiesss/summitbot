@@ -18,6 +18,7 @@ const {
 } = require('discord.js');
 const inactivityStore = require('./inactivityStore');
 const warningStore = require('./warningStore');
+const { bonusItems, bonusSignature } = require('./guideAttendeeBonus');
 const {
   scheduleKey, localClock, nextCutoffDate, nextDateAfterReport,
   reportingPeriod, currentPeriod, dueFor, isWithin, savedPeriods, cutoffTime, SCHEDULE,
@@ -87,7 +88,7 @@ function paymentItems(entry, department) {
     return isId(entry.onDutyId) ? [{ id: entry.onDutyId, amount: Number(entry.totalRobux || 0),
       unpaid: entry.paymentStatus === 'unpaid' ? Number(entry.totalRobux || 0) : 0 }] : [];
   }
-  return (entry.basePayments || []).filter(p => isId(p.userId)).map(p => ({
+  return [...(entry.basePayments || []), ...bonusItems(entry)].filter(p => isId(p.userId)).map(p => ({
     id: p.userId, amount: Number(p.robux || 0),
     unpaid: p.status === 'unpaid' ? Number(p.robux || 0) : 0,
   }));
@@ -272,7 +273,11 @@ function formatLog(e, number, dept) {
     const coHosts = (e.coHostIds || []).map(mention).join(', ') || 'N/A';
     return `**#${number}** ${removed ? '🚫 REMOVED' : '✅'} ${e.date} · ${url}\n` +
       `Guide: ${mention(e.guideId)} · Co-Host: ${coHosts} · ${escapeText(e.mountain || 'No route').slice(0, 120)}` +
-      (e.manual ? ` · Climbers: ${e.verifiedClimberCount}\nReason: ${escapeText(e.manualReason).slice(0, 120)}` : '');
+      (e.verifiedClimberCount != null && ['manual_verified_count', 'verified_inclusive_count'].includes(e.attendeeCountStatus)
+        ? ` · Climbers: ${e.verifiedClimberCount} · Eligible: ${e.eligibleAttendeeCount}` : '') +
+      (bonusItems(e).length ? ` · Bonus: ${money(bonusItems(e)[0].robux)}` : '') +
+      (e.attendeeBonusStatus === 'monthly_limit_reached' ? ' · Monthly bonus limit reached' : '') +
+      (e.manual ? `\nReason: ${escapeText(e.manualReason).slice(0, 120)}` : '');
   }
   const kind = e.byType || {};
   return `**#${number}** ${removed ? '🚫 REMOVED' : '✅'} ${e.date} · ${url}\n` +
@@ -312,7 +317,7 @@ function render(dept, result, week, page = 0) {
       .setDescription(`**Period:** ${result.period.start} – ${result.period.end}\n` +
         `**Earned from approved logs:** ${money(gross)}\n` +
         `**Still unpaid from these logs:** ${money(due)}\n` +
-        '*Approved Discord and manual log base payouts are included. Separate balance adjustments and Guide attendee bonuses are not included yet.*')
+        '*Includes approved Discord and manual log base payouts and eligible Guide attendee bonuses. Separate balance adjustments are not included.*')
       .setFooter({ text: 'No automatic payout is performed.' }),
     new EmbedBuilder().setColor(0x3498db).setTitle(`Staff payments · Page ${page + 1}/${pages}`)
       .setDescription(list.join('\n') || 'No staff to display.')];
@@ -422,9 +427,9 @@ function startWeeklyStaffReports(client, { listener, pollMs = SETTINGS.pollMs, n
       const result = buildWeek(logs, week);
       // Serialize warning writes with live log writes to avoid stale JSON overwrites.
       syncWarnings(week, result, state);
-      return result;
+      return { result, signature: bonusSignature(logs.guideExpeditions, week.period) };
     };
-    const result = typeof listener.withLedgerLock === 'function'
+    const { result, signature } = typeof listener.withLedgerLock === 'function'
       ? await listener.withLedgerLock(calculate) : calculate();
     for (const dept of ['guide', 'sar', 'payments']) {
       const channel = await client.channels.fetch(reportChannel(dept));
@@ -447,6 +452,7 @@ function startWeeklyStaffReports(client, { listener, pollMs = SETTINGS.pollMs, n
       saveState(state);
     }
     week.needsRefresh = false;
+    week.attendeeBonusSignature = signature;
     saveState(state);
     return { week, result };
   }
@@ -494,10 +500,15 @@ function startWeeklyStaffReports(client, { listener, pollMs = SETTINGS.pollMs, n
       state.nextPublishDate = latest.nextPublishDate;
       state.weeks = latest.weeks;
     }
-    // Retry report edits interrupted after a senior removed an invalid log.
+    // Refresh a previously published week if a late approval or correction
+    // moved an unpaid monthly bonus into or out of that week. The signature
+    // lives in report state; the listener never races this state writer.
     const latest = getState();
+    const logs = readObject('stafflogs.json', () => ({ guideExpeditions: {} }));
     for (const week of Object.values(latest.weeks)) {
-      if (week.needsRefresh) {
+      const changedBonus = Boolean(week.period && week.posts?.payments?.messageId &&
+        (week.attendeeBonusSignature || '[]') !== bonusSignature(logs.guideExpeditions, week.period));
+      if (week.needsRefresh || changedBonus) {
         if (typeof listener.refreshStatisticsQueued === 'function') await listener.refreshStatisticsQueued(now());
         await publishForDate(week.period.publishDate);
       }
@@ -571,7 +582,10 @@ function startWeeklyStaffReports(client, { listener, pollMs = SETTINGS.pollMs, n
         'Total climbers: ' + entry.verifiedClimberCount + ' · Eligible attendees: ' + entry.eligibleAttendeeCount,
         'Quota: +1 host / +0.5 per co-host',
         'Base Robux: ' + entry.basePayments.map(p => mention(p.userId) + ' ' + money(p.robux)).join(', '),
-        'Attendee bonus is not calculated yet.');
+        'Estimated attendee bonus: ' + (bonusItems(entry).length
+          ? money(bonusItems(entry)[0].robux) : entry.attendeeBonusStatus === 'monthly_limit_reached'
+            ? '0 R$ (monthly limit reached)' : '0 R$') +
+          ' (rechecked at confirmation; earlier unpaid awards may be reallocated).');
     } else {
       lines.push('S&R: ' + mention(entry.onDutyId),
         'Heal ' + entry.byType.heal.length + ' / Lost/Guide ' + entry.byType.guide.length + ' / Supply ' + entry.byType.supply.length,
