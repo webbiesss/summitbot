@@ -62,8 +62,8 @@ test('Saturday cutoff uses the exact instant; no exemption is applied to a previ
 });
 
 test('both departments excuse the same member without altering points, earnings or warning balances', () => {
-  const user = id(4), ordinary = id(5);
-  const people = [{ id: user, name: 'Exempt member' }, { id: ordinary, name: 'Ordinary member' }];
+  const user = id(4), ordinary = id(5), idle = id(8);
+  const people = [{ id: user, name: 'Exempt member' }, { id: ordinary, name: 'Ordinary member' }, { id: idle, name: 'Idle exempt member' }];
   const week = { period: active, roster: { guide: people, sar: people } };
   const logs = {
     staff: { [user]: { guide: { warnings: 2 }, sar: { warnings: 3 } } },
@@ -82,6 +82,7 @@ test('both departments excuse the same member without altering points, earnings 
   const savedPay = fs.readFileSync(file('staffpayments.json'), 'utf8');
   const before = buildWeek(logs, week);
   set(user, true, 0, '2026-12-16T18:00:00Z');
+  set(idle, true, 0, '2026-12-16T18:00:00Z');
   const after = buildWeek(logs, week);
   for (const dept of ['guide', 'sar']) {
     const person = after.byDept[dept].people.find(p => p.id === user);
@@ -90,6 +91,8 @@ test('both departments excuse the same member without altering points, earnings 
     assert.equal(person.needsWarning, false);
     assert.equal(person.score, before.byDept[dept].people.find(p => p.id === user).score);
     assert.equal(other.needsWarning, true);
+    assert.equal(after.byDept[dept].people.find(p => p.id === idle).score, 0);
+    assert.equal(after.byDept[dept].people.find(p => p.id === idle).needsWarning, false);
   }
   assert.deepEqual(before.payments, after.payments);
   assert.equal(after.payments.find(p => p.id === user).total, 8);
