@@ -93,7 +93,8 @@ function paymentItems(entry, department) {
 }
 function buildWeek(logs, week) {
   const period = week.period;
-  const notices = inactivityStore.load().notices;
+  const inactivity = inactivityStore.load();
+  const notices = inactivity.notices;
   const byDept = {};
   const earned = new Map();
   for (const dept of ['guide', 'sar']) {
@@ -127,9 +128,10 @@ function buildWeek(logs, week) {
     const roster = week.roster?.[dept] || [];
     const people = roster.map(u => {
       const score = scores.get(u.id) || 0;
-      const excused = notices.some(n => n.userId === u.id && !n.removedAt &&
+      const permanentlyExcused = inactivityStore.isPermanentExemptForPeriod(u.id, period, inactivity);
+      const excused = permanentlyExcused || notices.some(n => n.userId === u.id && !n.removedAt &&
         n.startDate <= period.end && n.endDate >= period.start);
-      return { ...u, score, quota: target, excused, needsWarning: score < target && !excused,
+      return { ...u, score, quota: target, excused, permanentlyExcused, needsWarning: score < target && !excused,
         hostedOrRescued: activity.get(u.id) || 0 };
     }).sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
     const uniqueScores = [...new Set(people.map(x => x.score).filter(n => n > 0))].sort((a, b) => b - a);
@@ -247,7 +249,7 @@ function summaryPages(dept, result) {
   const lines = data.people.length ? data.people.map(p =>
     p.award + (p.needsWarning && p.award !== '❌' ? ' ❌' : '') + ' ' +
     mention(p.id) + ' — **' + points(p.score) + ' / ' + points(data.target) + '**' +
-    (p.excused ? ' (excused)' : '')) : ['No active department staff found.'];
+    (p.permanentlyExcused ? ' (indefinite exemption)' : p.excused ? ' (excused)' : '')) : ['No active department staff found.'];
   const warnings = data.people.filter(p => p.needsWarning).map(p => p.id);
   const final = [
     '', '**' + (dept === 'guide' ? 'Expeditions hosted' : 'S&R operations') + ':** ' + data.totalOperations,
@@ -413,7 +415,7 @@ function startWeeklyStaffReports(client, { listener, pollMs = SETTINGS.pollMs, n
     const logs = readObject('stafflogs.json', () => ({ staff: {}, guideExpeditions: {}, sarRescues: {} }));
     const result = buildWeek(logs, week);
     // Apply exactly one warning per missed department quota, unless any
-    // non-removed inactivity notice overlaps the reporting week.
+    // non-removed inactivity notice or indefinite exemption overlaps the reporting week.
     syncWarnings(week, result, state);
     for (const dept of ['guide', 'sar', 'payments']) {
       const channel = await client.channels.fetch(reportChannel(dept));
